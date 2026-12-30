@@ -35,8 +35,8 @@ static void print_step(uint64_t tick, EventMsg ev, ActionMsg act) {
 
 int main(void) {
     const char *snap_path = "/tmp/agent_passo1.snap";
-    AgentArena *arena = (AgentArena *)calloc(1, sizeof(AgentArena));
-    int16_t scratch[STATE_DIM];
+    AgentArena *arena = agent_arena_alloc();
+    _Alignas(32) int16_t scratch[STATE_DIM];
     assert(arena != NULL);
 
     agent_init(arena);
@@ -105,7 +105,7 @@ int main(void) {
            (unsigned long long)arena->header.cold_used,
            saved_crc);
 
-    AgentArena *restored = (AgentArena *)calloc(1, sizeof(AgentArena));
+    AgentArena *restored = agent_arena_alloc();
     assert(restored != NULL);
     assert(checkpoint_load(restored, snap_path) == 0);
     assert(restored->header.tick == 7ULL);
@@ -129,8 +129,8 @@ int main(void) {
     assert(checkpoint_load(restored, snap_path) == -1);
     printf("Corrupcao detectada e rejeitada com seguranca pelo CRC32.\n");
 
-    free(arena);
-    free(restored);
+    agent_arena_free(arena);
+    agent_arena_free(restored);
     printf("TODOS OS TESTES DO PASSO 1 PASSARAM!\n");
     return 0;
 }

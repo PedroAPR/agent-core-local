@@ -113,7 +113,7 @@ int checkpoint_load(AgentArena *arena, const char *path) {
         return -1;
     }
 
-    AgentArena *tmp = (AgentArena *)calloc(1, sizeof(AgentArena));
+    AgentArena *tmp = agent_arena_alloc();
     if (tmp == NULL) {
         fclose(fp);
         return -1;
@@ -126,7 +126,7 @@ int checkpoint_load(AgentArena *arena, const char *path) {
         fread(tmp->cold.entries, sizeof(ColdEntry), cold_count, fp) != cold_count) ok = 0;
     fclose(fp);
     if (!ok) {
-        free(tmp);
+        agent_arena_free(tmp);
         return -1;
     }
 
@@ -135,11 +135,11 @@ int checkpoint_load(AgentArena *arena, const char *path) {
         tmp->hot.ring_count > EVENT_RING_CAP ||
         tmp->hot.payload_head >= PAYLOAD_SLOTS ||
         hdr.checksum != expected_crc) {
-        free(tmp);
+        agent_arena_free(tmp);
         return -1;
     }
 
     memcpy(arena, tmp, sizeof(AgentArena));
-    free(tmp);
+    agent_arena_free(tmp);
     return 0;
 }

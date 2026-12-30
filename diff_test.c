@@ -24,8 +24,8 @@ static uint32_t compute_energy(const int16_t *ws) {
 }
 
 int main(void) {
-    AgentArena *arena = (AgentArena *)calloc(1, sizeof(AgentArena));
-    int16_t scratch[STATE_DIM];
+    AgentArena *arena = agent_arena_alloc();
+    _Alignas(32) int16_t scratch[STATE_DIM];
     if (arena == NULL) return 1;
 
     agent_init(arena);
@@ -68,6 +68,6 @@ int main(void) {
                (unsigned)ws_hash);
     }
 
-    free(arena);
+    agent_arena_free(arena);
     return 0;
 }

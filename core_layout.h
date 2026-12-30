@@ -54,10 +54,14 @@ typedef struct {
     _Alignas(64) HotZone  hot;
     _Alignas(64) ColdZone cold;
 } AgentArena;
+_Static_assert(sizeof(AgentArena) % 64 == 0, "AgentArena deve ter tamanho multiplo de 64 bytes");
 
+AgentArena        *agent_arena_alloc(void);
+void               agent_arena_free(AgentArena *arena);
 void               agent_init(AgentArena *arena);
 uint32_t           payload_put(HotZone *hot, const void *data, uint16_t len);
 const PayloadSlot *payload_get(const HotZone *hot, uint32_t payload_ref);
+void               step_working_scalar(const int16_t *cur, int16_t *next, EventMsg ev);
 void               step_working(const int16_t *cur, int16_t *next, EventMsg ev);
 ActionMsg          route_event(AgentArena *arena, EventMsg ev, uint64_t next_tick);
 ActionMsg          step_agent(AgentArena *arena, int16_t *scratch_ws, EventMsg ev);
