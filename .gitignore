@@ -2,6 +2,7 @@ agent_passo1
 agent_diff_c
 agent_demo
 agent_tg_cli
+agent_watcher
 test_telegram
 test_index
 bench_avx1
