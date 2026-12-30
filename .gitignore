@@ -1,0 +1,5 @@
+agent_passo1
+agent_demo
+*.o
+*.snap
+*.snap.tmp
