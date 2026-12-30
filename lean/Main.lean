@@ -1,4 +1,5 @@
 import AgentCore.Core
+import AgentCore.MiniJax
 
 open AgentCore
 

@@ -15,8 +15,10 @@ Núcleo mínimo de agente persistente local em **C11 + AVX1** com especificaçã
 5. **Watcher de Pasta + Watchdog Silencioso (`agent_watcher.c` + `scripts/gdrive_inbox_sync.py`):**
    - Varre uma pasta inbox emitindo `EV_INGEST_FILE_FOUND` → `ACT_INGEST_ENQUEUE` → `EV_INGEST_DONE` (pula duplicados automaticamente), suporta `--once` e `--daemon <dir> <snap> <interval_sec>`, e roda watchdog silencioso de integridade CRC32 + alerta de capacidade (`>90%`).
    - `scripts/gdrive_inbox_sync.py`: ponte zero-dependência para `Hub_IA/00_Caixa_de_Entrada/` via CLI `gdrive` (exporta Google Docs/Sheets/Slides, baixa `.txt`/`.md`/`.c`/`.h`/`.lean`, cache por `(file_id, modifiedTime)` e backoff exponencial contra 403 `RATE_LIMIT_EXCEEDED`).
-6. **Espelho Formal Lean 4 (`lean/AgentCore/Core.lean` + `lean/Main.lean`):**
-   - Provas sem `sorry` + teste diferencial bit a bit (`make diff-test`) contra o binário C11 (AVX1).
+6. **Espelho Formal Lean 4 + Mini-JAX (`lean/AgentCore/Core.lean`, `lean/AgentCore/MiniJax.lean`, `lean/Main.lean`):**
+   - Provas sem `sorry` (`clamp16_bounded`, `stepCell_bounded`, `scan_stepAgent_tick`, `vmap_comp`, `Dual.add_tan`, `Dual.mul_tan`, `Dual.grad_polyKernel`) + teste diferencial bit a bit (`make diff-test`) contra o binário C11 (AVX1).
+7. **Memória de Cálculo Executável no Google Colab (`notebooks/01_memoria_calculo_minijax_lean4.ipynb`):**
+   - Reproduz build C11/AVX1, audita `jax.lax.scan` + `jax.vmap(jax.grad)` contra C11 e Lean 4, e plota curva de energia e speedup AVX1.
 
 ## Como compilar, testar e rodar
 
