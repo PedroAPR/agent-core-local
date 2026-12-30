@@ -1,0 +1,10 @@
+name = "agent_core"
+version = "0.2.0"
+defaultTargets = ["agent_core_lean"]
+
+[[lean_lib]]
+name = "AgentCore"
+
+[[lean_exe]]
+name = "agent_core_lean"
+root = "Main"
