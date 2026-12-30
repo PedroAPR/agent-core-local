@@ -25,8 +25,9 @@ int64_t mod_weight_i64(uint8_t seed_byte, uint32_t class_idx) {
     return signed_w;
 }
 
-uint32_t predict_modular_seed(const int32_t *features, size_t n_feat,
-                              const uint8_t *seed, uint32_t n_classes) {
+uint32_t predict_modular_seed_bias(const int32_t *features, size_t n_feat,
+                                   const uint8_t *seed, const int8_t *bias,
+                                   uint32_t n_classes) {
     if (features == NULL || seed == NULL || n_feat == 0U || n_classes == 0U) {
         return 0U;
     }
@@ -34,7 +35,7 @@ uint32_t predict_modular_seed(const int32_t *features, size_t n_feat,
     int64_t  best_score = INT64_MIN;
 
     for (uint32_t c = 0U; c < n_classes; ++c) {
-        int64_t score = 0;
+        int64_t score = (bias != NULL) ? ((int64_t)bias[c] * MODULAR_BIAS_SCALE) : 0LL;
         for (size_t k = 0U; k < n_feat; ++k) {
             /* Usa os 24 bits mais significativos do peso modular para evitar overflow */
             int64_t w = mod_weight_i64(seed[k], c) >> 40;
@@ -46,4 +47,9 @@ uint32_t predict_modular_seed(const int32_t *features, size_t n_feat,
         }
     }
     return best_cls;
+}
+
+uint32_t predict_modular_seed(const int32_t *features, size_t n_feat,
+                              const uint8_t *seed, uint32_t n_classes) {
+    return predict_modular_seed_bias(features, n_feat, seed, NULL, n_classes);
 }

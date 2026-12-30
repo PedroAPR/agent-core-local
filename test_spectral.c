@@ -30,11 +30,15 @@ int main(void) {
                sample_bytes[i], w0, sample_bytes[i], w1);
     }
 
-    /* 4. Classificador modular deterministico sem matriz de pesos na RAM */
+    /* 4. Classificador modular deterministico sem matriz de pesos na RAM (com e sem bias) */
     const uint8_t seed[8] = { 37U, 65U, 97U, 123U, 41U, 73U, 89U, 101U };
+    const int8_t  bias[4] = { -120, -120, -120, 127 };
     uint32_t cls = predict_modular_seed(out_wave, 8U, seed, 4U);
     assert(cls < 4U);
-    printf("predict_modular_seed -> classe=%u (0 bytes de matriz na RAM)\n", cls);
+    uint32_t cls_b = predict_modular_seed_bias(out_wave, 8U, seed, bias, 4U);
+    assert(cls_b < 4U);
+    printf("predict_modular_seed -> classe=%u | com bias -> classe=%u (0 bytes de matriz na RAM)\n",
+           cls, cls_b);
     printf("TODOS OS TESTES ESPECTRAIS/MODULARES PASSARAM!\n");
     return 0;
 }

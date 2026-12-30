@@ -18,12 +18,23 @@ void bilinear_curv_1d(const int16_t *in, int32_t *out, size_t n);
  */
 int64_t mod_weight_i64(uint8_t seed_byte, uint32_t class_idx);
 
+#define MODULAR_BIAS_SCALE 1000000LL
+
 /*
  * Classificador linear sem matriz de pesos na RAM: gera pesos on-the-fly
- * a partir de uma semente compacta `seed[n_feat]` (ex: 32 bytes) e retorna
+ * a partir de uma semente compacta `seed[n_feat]` (ex: 64 ou 128 bytes) e retorna
  * a classe com maior score (0 .. n_classes-1).
  */
 uint32_t predict_modular_seed(const int32_t *features, size_t n_feat,
                               const uint8_t *seed, uint32_t n_classes);
+
+/*
+ * Variante com bias compacto de 1 byte por classe (`bias[n_classes]` em int8_t):
+ *   score[c] = (int64_t)bias[c] * MODULAR_BIAS_SCALE + sum_k(features[k] * (W(seed[k], c) >> 40))
+ * Total para 128 features + 10 classes = 138 bytes (zero matriz na RAM).
+ */
+uint32_t predict_modular_seed_bias(const int32_t *features, size_t n_feat,
+                                   const uint8_t *seed, const int8_t *bias,
+                                   uint32_t n_classes);
 
 #endif /* SPECTRAL_PROJ_H */
