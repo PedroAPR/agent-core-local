@@ -7,13 +7,16 @@ CFLAGS      ?= $(CFLAGS_XEON)
 TARGET      := agent_passo1
 DIFF_C      := agent_diff_c
 BENCH_AVX1  := bench_avx1
+TG_CLI      := agent_tg_cli
+TG_TEST     := test_telegram
 SRCS        := step.c checkpoint.c main.c
 HDRS        := contracts.h core_layout.h
+TG_HDRS     := $(HDRS) telegram_adapter.h
 LAKE        := $(HOME)/.elan/bin/lake
 
-.PHONY: all test lean diff-test bench verify-isa clean
+.PHONY: all test test-tg lean diff-test bench verify-isa clean
 
-all: $(TARGET) $(DIFF_C) $(BENCH_AVX1)
+all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST)
 
 $(TARGET): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(SRCS) -o $(TARGET)
@@ -24,8 +27,22 @@ $(DIFF_C): step.c diff_test.c $(HDRS)
 $(BENCH_AVX1): step.c bench_avx1.c $(HDRS)
 	$(CC) $(CFLAGS_XEON) step.c bench_avx1.c -o $(BENCH_AVX1)
 
+$(TG_CLI): step.c checkpoint.c telegram_adapter.c agent_tg_cli.c $(TG_HDRS)
+	$(CC) $(CFLAGS) step.c checkpoint.c telegram_adapter.c agent_tg_cli.c -o $(TG_CLI)
+
+$(TG_TEST): step.c telegram_adapter.c test_telegram.c $(TG_HDRS)
+	$(CC) $(CFLAGS) step.c telegram_adapter.c test_telegram.c -o $(TG_TEST)
+
 test: $(TARGET)
 	./$(TARGET)
+
+test-tg: $(TG_TEST) $(TG_CLI)
+	./$(TG_TEST)
+	rm -f /tmp/agent_tg_e2e.snap /tmp/agent_tg_e2e.snap.tmp
+	printf '/status\n/ingest /Hub_IA/00_Caixa_de_Entrada/doc.pdf\n/search roofline\n' | ./$(TG_CLI) /tmp/agent_tg_e2e.snap
+	printf '/status\n' | ./$(TG_CLI) /tmp/agent_tg_e2e.snap | grep -q 'tick=4'
+	python3 -m py_compile scripts/telegram_bridge.py
+	@echo "TELEGRAM E2E OK: persistencia entre reinicios (tick=4) + bridge Python validados!"
 
 lean:
 	cd lean && $(LAKE) build
@@ -48,4 +65,7 @@ verify-isa: $(BENCH_AVX1)
 	fi
 
 clean:
-	rm -f $(TARGET) $(DIFF_C) $(BENCH_AVX1) /tmp/agent_passo1.snap /tmp/agent_passo1.snap.tmp /tmp/trace_c11.txt /tmp/trace_lean.txt
+	rm -f $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) \
+	      /tmp/agent_passo1.snap /tmp/agent_passo1.snap.tmp \
+	      /tmp/agent_tg_e2e.snap /tmp/agent_tg_e2e.snap.tmp \
+	      /tmp/trace_c11.txt /tmp/trace_lean.txt

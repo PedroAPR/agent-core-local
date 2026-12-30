@@ -1,8 +1,11 @@
 agent_passo1
 agent_diff_c
 agent_demo
+agent_tg_cli
+test_telegram
 bench_avx1
 *.o
 *.snap
 *.snap.tmp
+__pycache__/
 lean/.lake/
