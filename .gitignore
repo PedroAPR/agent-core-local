@@ -5,6 +5,7 @@ agent_tg_cli
 agent_watcher
 test_telegram
 test_index
+test_spectral
 bench_avx1
 *.o
 *.snap

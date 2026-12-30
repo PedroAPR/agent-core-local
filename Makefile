@@ -12,14 +12,15 @@ TG_CLI      := agent_tg_cli
 TG_TEST     := test_telegram
 IDX_TEST    := test_index
 WATCHER     := agent_watcher
+SPEC_TEST   := test_spectral
 SRCS        := step.c checkpoint.c main.c
 HDRS        := contracts.h core_layout.h
 TG_HDRS     := $(HDRS) telegram_adapter.h local_index.h
 LAKE        := $(HOME)/.elan/bin/lake
 
-.PHONY: all test test-index test-tg test-watcher sync-drive lean diff-test bench verify-isa clean
+.PHONY: all test test-index test-tg test-watcher test-spectral sync-drive lean diff-test bench verify-isa clean
 
-all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) $(WATCHER)
+all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) $(WATCHER) $(SPEC_TEST)
 
 $(TARGET): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(SRCS) -o $(TARGET)
@@ -42,11 +43,17 @@ $(TG_TEST): step.c telegram_adapter.c test_telegram.c $(HDRS) telegram_adapter.h
 $(WATCHER): step.c checkpoint.c local_index.c agent_watcher.c $(HDRS) local_index.h
 	$(CC) $(CFLAGS) step.c checkpoint.c local_index.c agent_watcher.c -o $(WATCHER) $(LDLIBS_MATH)
 
+$(SPEC_TEST): spectral_proj.c test_spectral.c spectral_proj.h
+	$(CC) $(CFLAGS) spectral_proj.c test_spectral.c -o $(SPEC_TEST)
+
 test: $(TARGET)
 	./$(TARGET)
 
 test-index: $(IDX_TEST)
 	./$(IDX_TEST)
+
+test-spectral: $(SPEC_TEST)
+	./$(SPEC_TEST)
 
 test-watcher: $(WATCHER) $(TG_CLI)
 	rm -rf /tmp/watcher_inbox /tmp/watcher.snap /tmp/watcher.snap.idx

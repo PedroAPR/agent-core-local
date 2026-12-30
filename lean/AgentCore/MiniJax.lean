@@ -101,6 +101,57 @@ theorem grad_polyKernel (x : Int) : grad polyKernel x = 2 * x + 7 := by
   change (1 * x + x * 1) + (0 * x + 7 * 1) = 2 * x + 7
   omega
 
+/-- Prova formal: `grad (x ↦ x²) x = 2x`. -/
+theorem grad_square (x : Int) : grad (fun d => d * d) x = 2 * x := by
+  unfold grad var
+  change 1 * x + x * 1 = 2 * x
+  omega
+
+/-- Prova formal da regra da cadeia para composição de funções polinomiais via JVP:
+    `jvp (g ∘ f) x v = let (y, dy) := jvp f x v; jvp g y dy`. -/
+theorem jvp_comp (f g : Dual → Dual) (x v : Int) :
+    jvp (fun d => g (f d)) x v =
+      let r := jvp f x v
+      jvp g r.1 r.2 := by
+  rfl
+
 end Dual
+
+/-!
+## Primitivas da Arquitetura Espectral / 154 Bytes (Seção 3)
+
+1. `bilinearCurv1D`: não-linearidade bilinear local `S = x · (x_{i-1} - 2x_i + x_{i+1})`,
+   sem `exp`, `tanh` ou branches.
+2. `modPow64` / `modWeight64`: projeção determinística de pesos por wraparound em
+   `UInt64` (`c^(11 + d) mod 2^64`), gerando pesos inteiros com 0 bytes extras de RAM/VRAM.
+-/
+
+def bilinearCurv1D (prev curr next : Int) : Int :=
+  curr * (prev - 2 * curr + next)
+
+/-- Sinal constante tem curvatura nula (`S = 0`). -/
+theorem bilinearCurv1D_const_zero (c : Int) : bilinearCurv1D c c c = 0 := by
+  unfold bilinearCurv1D
+  have h : c - 2 * c + c = 0 := by omega
+  rw [h]
+  simp
+
+/-- Exponenciação modular exata em `UInt64` (aritmética mod `2^64`). -/
+def modPow64 (base : UInt64) : Nat → UInt64
+  | 0     => 1
+  | n + 1 => base * modPow64 base n
+
+/-- Peso determinístico estilo 154 bytes: `c^(11 + d) mod 2^64` como `Int64`. -/
+def modWeight64 (seedByte : UInt8) (classIdx : Nat) : Int64 :=
+  Int64.ofBitVec (modPow64 seedByte.toUInt64 (11 + classIdx)).toBitVec
+
+theorem modPow64_zero (b : UInt64) : modPow64 b 0 = 1 := rfl
+
+theorem modWeight64_deterministic (c1 c2 : UInt8) (d1 d2 : Nat)
+    (hc : c1 = c2) (hd : d1 = d2) :
+    modWeight64 c1 d1 = modWeight64 c2 d2 := by
+  subst hc
+  subst hd
+  rfl
 
 end AgentCore.MiniJax

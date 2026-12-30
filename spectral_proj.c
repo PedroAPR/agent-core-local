@@ -1,0 +1,49 @@
+#include "spectral_proj.h"
+#include <string.h>
+
+void bilinear_curv_1d(const int16_t *in, int32_t *out, size_t n) {
+    if (in == NULL || out == NULL || n == 0U) return;
+    for (size_t i = 0U; i < n; ++i) {
+        size_t prev_idx = (i == 0U) ? (n - 1U) : (i - 1U);
+        size_t next_idx = (i + 1U == n) ? 0U : (i + 1U);
+        int32_t prev = (int32_t)in[prev_idx];
+        int32_t curr = (int32_t)in[i];
+        int32_t next = (int32_t)in[next_idx];
+        out[i] = curr * (prev - 2 * curr + next);
+    }
+}
+
+int64_t mod_weight_i64(uint8_t seed_byte, uint32_t class_idx) {
+    uint64_t base = (uint64_t)seed_byte;
+    uint64_t acc  = 1ULL;
+    uint32_t exp  = 11U + class_idx;
+    for (uint32_t k = 0U; k < exp; ++k) {
+        acc *= base; /* wraparound modulo 2^64 bem definido em C11 para uint64_t */
+    }
+    int64_t signed_w;
+    memcpy(&signed_w, &acc, sizeof(signed_w));
+    return signed_w;
+}
+
+uint32_t predict_modular_seed(const int32_t *features, size_t n_feat,
+                              const uint8_t *seed, uint32_t n_classes) {
+    if (features == NULL || seed == NULL || n_feat == 0U || n_classes == 0U) {
+        return 0U;
+    }
+    uint32_t best_cls   = 0U;
+    int64_t  best_score = INT64_MIN;
+
+    for (uint32_t c = 0U; c < n_classes; ++c) {
+        int64_t score = 0;
+        for (size_t k = 0U; k < n_feat; ++k) {
+            /* Usa os 24 bits mais significativos do peso modular para evitar overflow */
+            int64_t w = mod_weight_i64(seed[k], c) >> 40;
+            score += (int64_t)features[k] * w;
+        }
+        if (score > best_score) {
+            best_score = score;
+            best_cls   = c;
+        }
+    }
+    return best_cls;
+}
