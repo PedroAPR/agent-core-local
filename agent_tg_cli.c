@@ -1,7 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
+#include "local_index.h"
 #include "telegram_adapter.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 static uint64_t now_epoch_ms(void) {
@@ -12,10 +14,15 @@ static uint64_t now_epoch_ms(void) {
 
 int main(int argc, char **argv) {
     const char *snap_path = (argc >= 2) ? argv[1] : "agent_state.snap";
+    char idx_path[512];
+    snprintf(idx_path, sizeof(idx_path), "%s.idx", snap_path);
 
     AgentArena *arena = agent_arena_alloc();
-    if (arena == NULL) {
-        fprintf(stderr, "erro: falha ao alocar AgentArena alinhada\n");
+    LocalIndex *index = local_index_alloc();
+    if (arena == NULL || index == NULL) {
+        fprintf(stderr, "erro: falha ao alocar AgentArena ou LocalIndex\n");
+        agent_arena_free(arena);
+        local_index_free(index);
         return 1;
     }
 
@@ -28,21 +35,67 @@ int main(int argc, char **argv) {
                 (unsigned long long)arena->header.cold_used);
     }
 
+    if (local_index_load(index, idx_path) != 0) {
+        local_index_init(index);
+    } else {
+        fprintf(stderr, "[agent_tg_cli] indice BM25 restaurado: docs=%u termos=%u\n",
+                index->doc_count, index->term_count);
+    }
+
     _Alignas(32) int16_t scratch[STATE_DIM];
     char line[512];
     char reply[512];
+    char arg_buf[PAYLOAD_MAX_DATA + 1U];
+    char summary[PAYLOAD_MAX_DATA + 1U];
 
     while (fgets(line, sizeof(line), stdin) != NULL) {
+        uint64_t ts = now_epoch_ms();
         EventMsg ev;
-        if (tg_parse_command(arena, now_epoch_ms(), line, &ev) != 0) {
-            printf("Comando desconhecido. Use: /status | /ingest <caminho_ou_url> | /search <consulta>\n");
+        if (tg_parse_command(arena, ts, line, &ev) != 0) {
+            printf("Comando desconhecido. Use: /status | /ingest <arquivo> | /search <consulta>\n");
             fflush(stdout);
             continue;
         }
 
+        /* Salto 1: Orquestrador recebe evento do Telegram */
         ActionMsg act = step_agent(arena, scratch, ev);
+        int index_dirty = 0;
+
+        /* Despacho SOA de 1 salto para servicos locais (Ingest / Search) */
+        if (act.kind == ACT_INGEST_ENQUEUE && act.target_svc == SVC_INGEST) {
+            const PayloadSlot *slot = payload_get(&arena->hot, act.payload_ref);
+            uint32_t doc_id = 0U;
+            int dedup = 0;
+            if (slot != NULL && slot->len > 0U && slot->len <= PAYLOAD_MAX_DATA) {
+                memcpy(arg_buf, slot->data, slot->len);
+                arg_buf[slot->len] = '\0';
+                doc_id = local_index_ingest_file(index, arg_buf, &dedup);
+                if (doc_id > 0U && !dedup) {
+                    index_dirty = 1;
+                }
+            }
+            EventMsg done_ev = { ts, EV_INGEST_DONE, (uint16_t)(dedup ? 1U : 0U), doc_id };
+            act = step_agent(arena, scratch, done_ev);
+        } else if (act.kind == ACT_SEARCH_ENQUEUE && act.target_svc == SVC_SEARCH) {
+            const PayloadSlot *slot = payload_get(&arena->hot, act.payload_ref);
+            summary[0] = '\0';
+            if (slot != NULL && slot->len > 0U && slot->len <= PAYLOAD_MAX_DATA) {
+                memcpy(arg_buf, slot->data, slot->len);
+                arg_buf[slot->len] = '\0';
+                (void)local_index_search_bm25(index, arg_buf, summary, sizeof(summary));
+            } else {
+                snprintf(summary, sizeof(summary), "Consulta vazia.");
+            }
+            uint32_t res_ref = payload_put(&arena->hot, summary, (uint16_t)strlen(summary));
+            EventMsg done_ev = { ts, EV_SEARCH_DONE, 0U, res_ref };
+            act = step_agent(arena, scratch, done_ev);
+        }
+
         if (checkpoint_save(arena, snap_path) != 0) {
             fprintf(stderr, "[agent_tg_cli] aviso: falha ao salvar snapshot em %s\n", snap_path);
+        }
+        if (index_dirty && local_index_save(index, idx_path) != 0) {
+            fprintf(stderr, "[agent_tg_cli] aviso: falha ao salvar indice em %s\n", idx_path);
         }
 
         if (tg_format_action(arena, act, reply, sizeof(reply)) < 0) {
@@ -54,5 +107,6 @@ int main(int argc, char **argv) {
     }
 
     agent_arena_free(arena);
+    local_index_free(index);
     return 0;
 }

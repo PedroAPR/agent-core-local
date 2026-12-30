@@ -3,9 +3,12 @@ agent_diff_c
 agent_demo
 agent_tg_cli
 test_telegram
+test_index
 bench_avx1
 *.o
 *.snap
 *.snap.tmp
+*.idx
+*.idx.tmp
 __pycache__/
 lean/.lake/

@@ -3,20 +3,22 @@ CFLAGS_BASE := -std=c11 -O2 -Wall -Wextra -Werror
 # Alvo Xeon E3-1270 v2 (Ivy Bridge): AVX1 + SSE4.2, sem AVX2 e sem FMA
 CFLAGS_XEON := $(CFLAGS_BASE) -mavx -mno-avx2 -mno-fma
 CFLAGS      ?= $(CFLAGS_XEON)
+LDLIBS_MATH := -lm
 
 TARGET      := agent_passo1
 DIFF_C      := agent_diff_c
 BENCH_AVX1  := bench_avx1
 TG_CLI      := agent_tg_cli
 TG_TEST     := test_telegram
+IDX_TEST    := test_index
 SRCS        := step.c checkpoint.c main.c
 HDRS        := contracts.h core_layout.h
-TG_HDRS     := $(HDRS) telegram_adapter.h
+TG_HDRS     := $(HDRS) telegram_adapter.h local_index.h
 LAKE        := $(HOME)/.elan/bin/lake
 
-.PHONY: all test test-tg lean diff-test bench verify-isa clean
+.PHONY: all test test-index test-tg lean diff-test bench verify-isa clean
 
-all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST)
+all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST)
 
 $(TARGET): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(SRCS) -o $(TARGET)
@@ -27,22 +29,32 @@ $(DIFF_C): step.c diff_test.c $(HDRS)
 $(BENCH_AVX1): step.c bench_avx1.c $(HDRS)
 	$(CC) $(CFLAGS_XEON) step.c bench_avx1.c -o $(BENCH_AVX1)
 
-$(TG_CLI): step.c checkpoint.c telegram_adapter.c agent_tg_cli.c $(TG_HDRS)
-	$(CC) $(CFLAGS) step.c checkpoint.c telegram_adapter.c agent_tg_cli.c -o $(TG_CLI)
+$(IDX_TEST): step.c checkpoint.c local_index.c test_index.c $(HDRS) local_index.h
+	$(CC) $(CFLAGS) step.c checkpoint.c local_index.c test_index.c -o $(IDX_TEST) $(LDLIBS_MATH)
 
-$(TG_TEST): step.c telegram_adapter.c test_telegram.c $(TG_HDRS)
+$(TG_CLI): step.c checkpoint.c local_index.c telegram_adapter.c agent_tg_cli.c $(TG_HDRS)
+	$(CC) $(CFLAGS) step.c checkpoint.c local_index.c telegram_adapter.c agent_tg_cli.c -o $(TG_CLI) $(LDLIBS_MATH)
+
+$(TG_TEST): step.c telegram_adapter.c test_telegram.c $(HDRS) telegram_adapter.h
 	$(CC) $(CFLAGS) step.c telegram_adapter.c test_telegram.c -o $(TG_TEST)
 
 test: $(TARGET)
 	./$(TARGET)
 
+test-index: $(IDX_TEST)
+	./$(IDX_TEST)
+
 test-tg: $(TG_TEST) $(TG_CLI)
 	./$(TG_TEST)
-	rm -f /tmp/agent_tg_e2e.snap /tmp/agent_tg_e2e.snap.tmp
-	printf '/status\n/ingest /Hub_IA/00_Caixa_de_Entrada/doc.pdf\n/search roofline\n' | ./$(TG_CLI) /tmp/agent_tg_e2e.snap
-	printf '/status\n' | ./$(TG_CLI) /tmp/agent_tg_e2e.snap | grep -q 'tick=4'
+	rm -f /tmp/agent_tg_e2e.snap /tmp/agent_tg_e2e.snap.tmp /tmp/agent_tg_e2e.snap.idx /tmp/agent_tg_e2e.snap.idx.tmp
+	printf 'GTX 760 Kepler sm_30 roofline 12 FLOPs por byte\n' > /tmp/e2e_gpu.txt
+	printf 'Lean 4 provas formais clamp16 Int.tdiv C11\n' > /tmp/e2e_lean.txt
+	printf '/status\n/ingest /tmp/e2e_gpu.txt\n/ingest /tmp/e2e_lean.txt\n/search roofline Kepler\n' | ./$(TG_CLI) /tmp/agent_tg_e2e.snap
+	printf '/search provas formais\n/status\n' | ./$(TG_CLI) /tmp/agent_tg_e2e.snap | tee /tmp/e2e_out.txt
+	grep -q 'e2e_lean.txt' /tmp/e2e_out.txt
+	grep -q 'cold_used=2' /tmp/e2e_out.txt
 	python3 -m py_compile scripts/telegram_bridge.py
-	@echo "TELEGRAM E2E OK: persistencia entre reinicios (tick=4) + bridge Python validados!"
+	@echo "TELEGRAM + INGEST + BM25 E2E OK: persistencia entre reinicios (cold_used=2 + BM25 hits)!"
 
 lean:
 	cd lean && $(LAKE) build
@@ -65,7 +77,9 @@ verify-isa: $(BENCH_AVX1)
 	fi
 
 clean:
-	rm -f $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) \
+	rm -f $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) \
 	      /tmp/agent_passo1.snap /tmp/agent_passo1.snap.tmp \
 	      /tmp/agent_tg_e2e.snap /tmp/agent_tg_e2e.snap.tmp \
-	      /tmp/trace_c11.txt /tmp/trace_lean.txt
+	      /tmp/agent_tg_e2e.snap.idx /tmp/agent_tg_e2e.snap.idx.tmp \
+	      /tmp/test_local.idx /tmp/test_local.idx.tmp \
+	      /tmp/trace_c11.txt /tmp/trace_lean.txt /tmp/e2e_out.txt
