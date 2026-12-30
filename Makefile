@@ -17,7 +17,7 @@ HDRS        := contracts.h core_layout.h
 TG_HDRS     := $(HDRS) telegram_adapter.h local_index.h
 LAKE        := $(HOME)/.elan/bin/lake
 
-.PHONY: all test test-index test-tg test-watcher lean diff-test bench verify-isa clean
+.PHONY: all test test-index test-tg test-watcher sync-drive lean diff-test bench verify-isa clean
 
 all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) $(WATCHER)
 
@@ -60,6 +60,9 @@ test-watcher: $(WATCHER) $(TG_CLI)
 	grep -q 'watchdog.txt' /tmp/watcher_out.txt
 	grep -q 'cold_used=2' /tmp/watcher_out.txt
 	@echo "WATCHER + WATCHDOG SILENCIOSO OK!"
+
+sync-drive: $(WATCHER)
+	python3 scripts/gdrive_inbox_sync.py --verbose
 
 test-tg: $(TG_TEST) $(TG_CLI)
 	./$(TG_TEST)

@@ -12,8 +12,9 @@ Núcleo mínimo de agente persistente local em **C11 + AVX1** com especificaçã
    - Deduplicação por hash **FNV-1a 32-bit**, tokenização e consolidação automática na `ColdZone`.
 4. **Índice e Busca Local (`local_index.h/.c`):**
    - Índice invertido de capacidade fixa (`256` docs, `4.096` termos, `16.384` postings), ranking **BM25 (`k1=1.5, b=0.75`)** e persistência atômica CRC32 (`<snap>.idx`).
-5. **Watcher de Pasta + Watchdog Silencioso (`agent_watcher.c`):**
+5. **Watcher de Pasta + Watchdog Silencioso (`agent_watcher.c` + `scripts/gdrive_inbox_sync.py`):**
    - Varre uma pasta inbox emitindo `EV_INGEST_FILE_FOUND` → `ACT_INGEST_ENQUEUE` → `EV_INGEST_DONE` (pula duplicados automaticamente), suporta `--once` e `--daemon <dir> <snap> <interval_sec>`, e roda watchdog silencioso de integridade CRC32 + alerta de capacidade (`>90%`).
+   - `scripts/gdrive_inbox_sync.py`: ponte zero-dependência para `Hub_IA/00_Caixa_de_Entrada/` via CLI `gdrive` (exporta Google Docs/Sheets/Slides, baixa `.txt`/`.md`/`.c`/`.h`/`.lean`, cache por `(file_id, modifiedTime)` e backoff exponencial contra 403 `RATE_LIMIT_EXCEEDED`).
 6. **Espelho Formal Lean 4 (`lean/AgentCore/Core.lean` + `lean/Main.lean`):**
    - Provas sem `sorry` + teste diferencial bit a bit (`make diff-test`) contra o binário C11 (AVX1).
 
@@ -26,14 +27,15 @@ make test          # Testes unitários C11 (AVX1) + persistência atômica + rej
 make test-index    # Testes de deduplicação FNV-1a, ranking BM25 e CRC32 do índice
 make test-tg       # Fluxo E2E completo (/status, /ingest, /search) com reinício persistente
 make test-watcher  # Watcher automático de pasta + watchdog silencioso CRC32
+make sync-drive    # Sincroniza Hub_IA/00_Caixa_de_Entrada/ do Drive -> agent_watcher
 make diff-test     # Compila Lean 4 (lake build) e valida C11 (AVX1) vs Lean 4 bit a bit
 make bench         # Equivalência (4,096M células) + benchmark escalar vs AVX1 (3,08x)
 make verify-isa    # Confirma via objdump que não há AVX2/FMA/AVX-512 em step_working
 ```
 
-Uso contínuo do watcher e do bot Telegram:
+Uso contínuo do watcher, sync do Drive e bot Telegram:
 
 ```bash
-./agent_watcher --daemon ./inbox ./agent_state.snap 15
+python3 scripts/gdrive_inbox_sync.py --daemon 60 --verbose
 TELEGRAM_BOT_TOKEN="..." TELEGRAM_ALLOWED_CHAT_ID="..." python3 scripts/telegram_bridge.py
 ```

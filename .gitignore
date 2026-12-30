@@ -12,4 +12,5 @@ bench_avx1
 *.idx
 *.idx.tmp
 __pycache__/
+inbox_drive/
 lean/.lake/
