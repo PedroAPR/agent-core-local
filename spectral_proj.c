@@ -1,5 +1,8 @@
 #include "spectral_proj.h"
 #include <string.h>
+#if defined(__AVX__) && defined(__SSE4_1__)
+#include <immintrin.h>
+#endif
 
 void bilinear_curv_1d(const int16_t *in, int32_t *out, size_t n) {
     if (in == NULL || out == NULL || n == 0U) return;
@@ -52,4 +55,29 @@ uint32_t predict_modular_seed_bias(const int32_t *features, size_t n_feat,
 uint32_t predict_modular_seed(const int32_t *features, size_t n_feat,
                               const uint8_t *seed, uint32_t n_classes) {
     return predict_modular_seed_bias(features, n_feat, seed, NULL, n_classes);
+}
+
+int32_t leaky_relu_s3_scalar(int32_t x) {
+    /* Shift aritmetico equivalente a Int.fdiv x 8 no Lean 4 (sem UB em INT32_MIN) */
+    if (x >= 0) return x;
+    if (x == INT32_MIN) return -268435456;
+    return -((-x + 7) / 8);
+}
+
+void leaky_relu_s3_vec(const int32_t *in, int32_t *out, size_t n) {
+    if (in == NULL || out == NULL || n == 0U) return;
+    size_t i = 0U;
+#if defined(__AVX__) && defined(__SSE4_1__)
+    /* Identidade branchless provada em MiniJax.leakyReluS3_eq_max_shift:
+     *   leaky_relu_s3(x) == max(x, x >> 3)  (2 instrucoes AVX1: vpsrad + vpmaxsd) */
+    for (; i + 4U <= n; i += 4U) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(in + i));
+        __m128i s = _mm_srai_epi32(v, 3);
+        __m128i r = _mm_max_epi32(v, s);
+        _mm_storeu_si128((__m128i *)(out + i), r);
+    }
+#endif
+    for (; i < n; ++i) {
+        out[i] = leaky_relu_s3_scalar(in[i]);
+    }
 }

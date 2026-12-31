@@ -154,4 +154,42 @@ theorem modWeight64_deterministic (c1 c2 : UInt8) (d1 d2 : Nat)
   subst hd
   rfl
 
+/-!
+## Ativação Hardcoded: `leakyReluS3` (α = 1/8 via shift aritmético `>> 3`)
+
+Em x86 AVX1 (`vpsrad` + `vpmaxsd`), o shift aritmético `x >> 3` equivale exatamente
+a `Int.fdiv x 8`, e `leakyReluS3 x = max x (Int.fdiv x 8)` sem nenhum branch!
+-/
+
+def leakyReluS3 (x : Int) : Int :=
+  if x ≥ 0 then x else x / 8
+
+theorem leakyReluS3_zero : leakyReluS3 0 = 0 := rfl
+
+theorem leakyReluS3_nonneg (x : Int) (h : x ≥ 0) : leakyReluS3 x = x := by
+  unfold leakyReluS3
+  simp [h]
+
+/-- Prova formal (sem dying ReLU): entradas negativas permanecem estritamente negativas
+    e limitadas entre `x` e `0`. -/
+theorem leakyReluS3_neg_bound (x : Int) (h : x < 0) :
+    x ≤ leakyReluS3 x ∧ leakyReluS3 x < 0 := by
+  unfold leakyReluS3
+  have hn : ¬ (x ≥ 0) := by omega
+  simp [hn]
+  omega
+
+/-- Prova formal da identidade branchless de 2 instruções AVX1 (`vpsrad` + `vpmaxsd`):
+    `leakyReluS3 x = max x (x / 8)` para todo inteiro `x`. -/
+theorem leakyReluS3_eq_max_shift (x : Int) :
+    leakyReluS3 x = max x (x / 8) := by
+  unfold leakyReluS3
+  split <;> omega
+
+/-- Prova formal de monotonicidade: `x ≤ y → leakyReluS3 x ≤ leakyReluS3 y`. -/
+theorem leakyReluS3_mono (x y : Int) (h : x ≤ y) :
+    leakyReluS3 x ≤ leakyReluS3 y := by
+  rw [leakyReluS3_eq_max_shift, leakyReluS3_eq_max_shift]
+  omega
+
 end AgentCore.MiniJax

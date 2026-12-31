@@ -39,6 +39,20 @@ int main(void) {
     assert(cls_b < 4U);
     printf("predict_modular_seed -> classe=%u | com bias -> classe=%u (0 bytes de matriz na RAM)\n",
            cls, cls_b);
+
+    /* 5. Ativacao leaky_relu_s3 (AVX1 branchless 2 ops vs escalar, incluindo extremos) */
+    const int32_t l_in[11] = { INT32_MIN, -1000, -17, -9, -8, -1, 0, 1, 7, 8, 1000 };
+    int32_t l_out[11];
+    leaky_relu_s3_vec(l_in, l_out, 11U);
+    for (size_t i = 0U; i < 11U; ++i) {
+        int32_t ref = leaky_relu_s3_scalar(l_in[i]);
+        assert(l_out[i] == ref);
+    }
+    assert(l_out[0] == -268435456 && l_out[3] == -2 && l_out[4] == -1 && l_out[5] == -1);
+    assert(l_out[6] == 0 && l_out[7] == 1 && l_out[10] == 1000);
+    printf("leaky_relu_s3 (AVX1 vpsrad+vpmaxsd): [-1000,-9,-8,-1,0,8] -> [%d,%d,%d,%d,%d,%d]\n",
+           l_out[1], l_out[3], l_out[4], l_out[5], l_out[6], l_out[9]);
+
     printf("TODOS OS TESTES ESPECTRAIS/MODULARES PASSARAM!\n");
     return 0;
 }

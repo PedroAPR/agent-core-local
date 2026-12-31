@@ -37,4 +37,12 @@ uint32_t predict_modular_seed_bias(const int32_t *features, size_t n_feat,
                                    const uint8_t *seed, const int8_t *bias,
                                    uint32_t n_classes);
 
+/*
+ * Ativacao Leaky ReLU hardcoded (alpha = 1/8 via shift aritmetico >> 3):
+ *   f(x) = max(x, x >> 3) — identidade provada em MiniJax.leakyReluS3_eq_max_shift.
+ * Versao vetorizada usa apenas 2 instrucoes AVX1 (vpsrad + vpmaxsd), zero branches.
+ */
+int32_t leaky_relu_s3_scalar(int32_t x);
+void    leaky_relu_s3_vec(const int32_t *in, int32_t *out, size_t n);
+
 #endif /* SPECTRAL_PROJ_H */
