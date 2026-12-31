@@ -14,14 +14,15 @@ IDX_TEST    := test_index
 WATCHER     := agent_watcher
 SPEC_TEST   := test_spectral
 OCR_TEST    := test_ocr_engine
+KG_TEST     := test_mini_kg
 SRCS        := step.c checkpoint.c main.c
 HDRS        := contracts.h core_layout.h
-TG_HDRS     := $(HDRS) telegram_adapter.h local_index.h
+TG_HDRS     := $(HDRS) telegram_adapter.h local_index.h mini_kg.h
 LAKE        := $(HOME)/.elan/bin/lake
 
-.PHONY: all test test-index test-tg test-watcher test-spectral test-ocr sync-drive lean diff-test bench verify-isa clean
+.PHONY: all test test-index test-tg test-watcher test-spectral test-ocr test-kg sync-drive lean diff-test bench verify-isa clean
 
-all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) $(WATCHER) $(SPEC_TEST) $(OCR_TEST)
+all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) $(WATCHER) $(SPEC_TEST) $(OCR_TEST) $(KG_TEST)
 
 $(TARGET): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(SRCS) -o $(TARGET)
@@ -35,8 +36,8 @@ $(BENCH_AVX1): step.c bench_avx1.c $(HDRS)
 $(IDX_TEST): step.c checkpoint.c local_index.c test_index.c $(HDRS) local_index.h
 	$(CC) $(CFLAGS) step.c checkpoint.c local_index.c test_index.c -o $(IDX_TEST) $(LDLIBS_MATH)
 
-$(TG_CLI): step.c checkpoint.c local_index.c telegram_adapter.c agent_tg_cli.c $(TG_HDRS)
-	$(CC) $(CFLAGS) step.c checkpoint.c local_index.c telegram_adapter.c agent_tg_cli.c -o $(TG_CLI) $(LDLIBS_MATH)
+$(TG_CLI): step.c checkpoint.c local_index.c mini_kg.c telegram_adapter.c agent_tg_cli.c $(TG_HDRS)
+	$(CC) $(CFLAGS) step.c checkpoint.c local_index.c mini_kg.c telegram_adapter.c agent_tg_cli.c -o $(TG_CLI) $(LDLIBS_MATH)
 
 $(TG_TEST): step.c telegram_adapter.c test_telegram.c $(HDRS) telegram_adapter.h
 	$(CC) $(CFLAGS) step.c telegram_adapter.c test_telegram.c -o $(TG_TEST)
@@ -50,6 +51,9 @@ $(SPEC_TEST): spectral_proj.c test_spectral.c spectral_proj.h
 $(OCR_TEST): ocr_engine.c test_ocr_engine.c ocr_engine.h
 	$(CC) $(CFLAGS_XEON) ocr_engine.c test_ocr_engine.c -o $(OCR_TEST) $(LDLIBS_MATH)
 
+$(KG_TEST): step.c checkpoint.c local_index.c mini_kg.c test_mini_kg.c $(HDRS) local_index.h mini_kg.h
+	$(CC) $(CFLAGS_XEON) step.c checkpoint.c local_index.c mini_kg.c test_mini_kg.c -o $(KG_TEST) $(LDLIBS_MATH)
+
 test: $(TARGET)
 	./$(TARGET)
 
@@ -61,6 +65,9 @@ test-spectral: $(SPEC_TEST)
 
 test-ocr: $(OCR_TEST)
 	./$(OCR_TEST)
+
+test-kg: $(KG_TEST)
+	./$(KG_TEST)
 
 test-watcher: $(WATCHER) $(TG_CLI)
 	rm -rf /tmp/watcher_inbox /tmp/watcher.snap /tmp/watcher.snap.idx

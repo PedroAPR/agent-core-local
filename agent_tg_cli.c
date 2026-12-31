@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "local_index.h"
+#include "mini_kg.h"
 #include "telegram_adapter.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,14 +16,18 @@ static uint64_t now_epoch_ms(void) {
 int main(int argc, char **argv) {
     const char *snap_path = (argc >= 2) ? argv[1] : "agent_state.snap";
     char idx_path[512];
+    char kg_path[512];
     snprintf(idx_path, sizeof(idx_path), "%s.idx", snap_path);
+    snprintf(kg_path,  sizeof(kg_path),  "%s.kg",  snap_path);
 
     AgentArena *arena = agent_arena_alloc();
     LocalIndex *index = local_index_alloc();
-    if (arena == NULL || index == NULL) {
-        fprintf(stderr, "erro: falha ao alocar AgentArena ou LocalIndex\n");
+    MiniKg     *kg    = mini_kg_alloc();
+    if (arena == NULL || index == NULL || kg == NULL) {
+        fprintf(stderr, "erro: falha ao alocar AgentArena, LocalIndex ou MiniKg\n");
         agent_arena_free(arena);
         local_index_free(index);
+        mini_kg_free(kg);
         return 1;
     }
 
@@ -40,6 +45,13 @@ int main(int argc, char **argv) {
     } else {
         fprintf(stderr, "[agent_tg_cli] indice BM25 restaurado: docs=%u termos=%u\n",
                 index->doc_count, index->term_count);
+    }
+
+    if (mini_kg_load(kg, kg_path) != 0) {
+        mini_kg_init(kg);
+    } else {
+        fprintf(stderr, "[agent_tg_cli] Mini-KG restaurado: nos=%u arestas=%u\n",
+                kg->header.node_count, kg->header.edge_count);
     }
 
     _Alignas(32) int16_t scratch[STATE_DIM];
@@ -61,7 +73,7 @@ int main(int argc, char **argv) {
         ActionMsg act = step_agent(arena, scratch, ev);
         int index_dirty = 0;
 
-        /* Despacho SOA de 1 salto para servicos locais (Ingest / Search) */
+        /* Despacho SOA de 1 salto para servicos locais (Ingest / Search + Mini-KG) */
         if (act.kind == ACT_INGEST_ENQUEUE && act.target_svc == SVC_INGEST) {
             const PayloadSlot *slot = payload_get(&arena->hot, act.payload_ref);
             uint32_t doc_id = 0U;
@@ -71,6 +83,7 @@ int main(int argc, char **argv) {
                 arg_buf[slot->len] = '\0';
                 doc_id = local_index_ingest_file(index, arg_buf, &dedup);
                 if (doc_id > 0U && !dedup) {
+                    (void)mini_kg_ingest_from_index(kg, index, NULL, doc_id);
                     index_dirty = 1;
                 }
             }
@@ -82,7 +95,10 @@ int main(int argc, char **argv) {
             if (slot != NULL && slot->len > 0U && slot->len <= PAYLOAD_MAX_DATA) {
                 memcpy(arg_buf, slot->data, slot->len);
                 arg_buf[slot->len] = '\0';
-                (void)local_index_search_bm25(index, arg_buf, summary, sizeof(summary));
+                int hits = local_index_search_bm25(index, arg_buf, summary, sizeof(summary));
+                if (hits == 0 && kg->header.node_count > 0U) {
+                    (void)mini_kg_reason(kg, arg_buf, NULL, summary, sizeof(summary));
+                }
             } else {
                 snprintf(summary, sizeof(summary), "Consulta vazia.");
             }
@@ -94,8 +110,13 @@ int main(int argc, char **argv) {
         if (checkpoint_save(arena, snap_path) != 0) {
             fprintf(stderr, "[agent_tg_cli] aviso: falha ao salvar snapshot em %s\n", snap_path);
         }
-        if (index_dirty && local_index_save(index, idx_path) != 0) {
-            fprintf(stderr, "[agent_tg_cli] aviso: falha ao salvar indice em %s\n", idx_path);
+        if (index_dirty) {
+            if (local_index_save(index, idx_path) != 0) {
+                fprintf(stderr, "[agent_tg_cli] aviso: falha ao salvar indice em %s\n", idx_path);
+            }
+            if (mini_kg_save(kg, kg_path) != 0) {
+                fprintf(stderr, "[agent_tg_cli] aviso: falha ao salvar Mini-KG em %s\n", kg_path);
+            }
         }
 
         if (tg_format_action(arena, act, reply, sizeof(reply)) < 0) {
@@ -108,5 +129,6 @@ int main(int argc, char **argv) {
 
     agent_arena_free(arena);
     local_index_free(index);
+    mini_kg_free(kg);
     return 0;
 }
