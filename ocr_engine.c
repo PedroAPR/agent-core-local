@@ -9,7 +9,7 @@
 #endif
 
 static const char BASE_CHARS[OCR_N_BASE + 1U] =
-    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.,;:!?-%";
+    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.,;:!?-%()/";
 
 uint32_t ocr_crc32(const uint8_t *data, size_t len) {
     uint32_t crc = 0xFFFFFFFFU;

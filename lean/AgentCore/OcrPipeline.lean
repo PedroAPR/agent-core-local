@@ -21,14 +21,14 @@ namespace AgentCore.OcrPipeline
 def GLYPH_H : Nat := 24
 def GLYPH_W : Nat := 24
 def DIFF_PASSES : Nat := 15
-def NUM_BASES : Nat := 70
+def NUM_BASES : Nat := 73    -- 70 originais + '(', ')', '/'
 def NUM_DIACRITICS : Nat := 6
-def NUM_GLYPHS : Nat := 92
+def NUM_GLYPHS : Nat := 95
 
 /-- Parâmetros `int8` da Mini-Diffusion (conv 2→16 3×3 + 16→16 3×3 + 16→1 3×3 + biases). -/
 def MINI_DIFF_BYTES : Nat := (2 * 16 * 9 + 16) + (16 * 16 * 9 + 16) + (16 * 1 * 9 + 1)
 
-/-- Parâmetros `int8` da Mini-CNN 6×6 (conv 1→16 + 16→32 + 32→24 + cabeça base 864→70 + cabeça diacrítico 600→6). -/
+/-- Parâmetros `int8` da Mini-CNN 6×6 (conv 1→16 + 16→32 + 32→24 + cabeça base 864→73 + cabeça diacrítico 600→6). -/
 def MINI_CNN_BYTES : Nat :=
   (1 * 16 * 9 + 16) + (16 * 32 * 9 + 32) + (32 * 24 * 9 + 24) +
   (6 * 6 * 24 * NUM_BASES + NUM_BASES) + ((2 * 6 * 24 + 2 * 6 * 24 + 24) * NUM_DIACRITICS + NUM_DIACRITICS)
@@ -36,9 +36,9 @@ def MINI_CNN_BYTES : Nat :=
 def TOTAL_MODEL_BYTES : Nat := MINI_DIFF_BYTES + MINI_CNN_BYTES
 def XEON_IVY_L2_BYTES : Nat := 262144  -- 256 KB por núcleo (Xeon E3-1270 v2)
 
-/-- Prova formal: o motor completo (Mini-Diffusion 2.769 B + Mini-CNN 75.892 B = 78.661 B)
+/-- Prova formal: o motor completo (Mini-Diffusion 2.769 B + Mini-CNN 78.487 B = 81.256 B = 79,35 KB)
     cabe com folga na cache L2 de 256 KB por núcleo do Xeon E3-1270 v2. -/
-theorem model_fits_xeon_l2 : TOTAL_MODEL_BYTES = 78661 ∧ TOTAL_MODEL_BYTES < XEON_IVY_L2_BYTES := by
+theorem model_fits_xeon_l2 : TOTAL_MODEL_BYTES = 81256 ∧ TOTAL_MODEL_BYTES < XEON_IVY_L2_BYTES := by
   decide
 
 /-! ## 2. Máquina de Estados SOA com Checagem Obrigatória de OCR -/

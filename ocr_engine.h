@@ -18,11 +18,11 @@
 #define OCR_MAGIC_1 'C'
 #define OCR_MAGIC_2 'R'
 #define OCR_MAGIC_3 'M'
-#define OCR_MODEL_VERSION 1U
+#define OCR_MODEL_VERSION 2U
 
 #define OCR_IMG_SZ      24U
 #define OCR_DIFF_STEPS  15U
-#define OCR_N_BASE      70U
+#define OCR_N_BASE      73U  /* 70 originais + '(', ')', '/' */
 #define OCR_N_DIAC       6U
 #define OCR_N_TENSORS   16U
 
@@ -41,17 +41,17 @@
 #define OCR_CNN_B2_N (32U)                    /*    32 */
 #define OCR_CNN_W3_N (3U * 3U * 32U * 24U)    /* 6.912 */
 #define OCR_CNN_B3_N (24U)                    /*    24 */
-#define OCR_CNN_WB_N (864U * OCR_N_BASE)      /* 60.480 */
-#define OCR_CNN_BB_N (OCR_N_BASE)             /*     70 */
+#define OCR_CNN_WB_N (864U * OCR_N_BASE)      /* 63.072 */
+#define OCR_CNN_BB_N (OCR_N_BASE)             /*     73 */
 #define OCR_CNN_WD_N (600U * OCR_N_DIAC)      /*  3.600 */
 #define OCR_CNN_BD_N (OCR_N_DIAC)             /*      6 */
 #define OCR_MINI_CNN_BYTES (OCR_CNN_W1_N + OCR_CNN_B1_N + OCR_CNN_W2_N + OCR_CNN_B2_N + OCR_CNN_W3_N + OCR_CNN_B3_N + OCR_CNN_WB_N + OCR_CNN_BB_N + OCR_CNN_WD_N + OCR_CNN_BD_N)
 
-#define OCR_TOTAL_WEIGHT_BYTES (OCR_MINI_DIFF_BYTES + OCR_MINI_CNN_BYTES) /* 78.661 */
+#define OCR_TOTAL_WEIGHT_BYTES (OCR_MINI_DIFF_BYTES + OCR_MINI_CNN_BYTES) /* 81.256 */
 
 _Static_assert(OCR_MINI_DIFF_BYTES == 2769U,  "Mini-Diffusion deve ter exatamente 2.769 bytes int8");
-_Static_assert(OCR_MINI_CNN_BYTES  == 75892U, "Mini-CNN deve ter exatamente 75.892 bytes int8");
-_Static_assert(OCR_TOTAL_WEIGHT_BYTES == 78661U, "Total de pesos deve ser 78.661 bytes (76,82 KB)");
+_Static_assert(OCR_MINI_CNN_BYTES  == 78487U, "Mini-CNN deve ter exatamente 78.487 bytes int8");
+_Static_assert(OCR_TOTAL_WEIGHT_BYTES == 81256U, "Total de pesos deve ser 81.256 bytes (79,35 KB)");
 
 typedef struct {
     char     magic[4];

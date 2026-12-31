@@ -45,6 +45,9 @@ int main(void) {
     ocr_decode_ptbr(14, 1, utf8); assert(strcmp(utf8, "\xC3\xA9") == 0); /* e + agudo = é */
     ocr_decode_ptbr(24, 1, utf8); assert(strcmp(utf8, "\xC3\xB3") == 0); /* o + agudo = ó */
     ocr_decode_ptbr(0,  0, utf8); assert(strcmp(utf8, "0") == 0);
+    ocr_decode_ptbr(70, 0, utf8); assert(strcmp(utf8, "(") == 0);
+    ocr_decode_ptbr(71, 0, utf8); assert(strcmp(utf8, ")") == 0);
+    ocr_decode_ptbr(72, 0, utf8); assert(strcmp(utf8, "/") == 0);
 
     /* 3. Teste de persistência OCRM + detecção de corrupção CRC32 */
     static OcrModel m1, m2;
