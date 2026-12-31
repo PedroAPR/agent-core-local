@@ -45,4 +45,15 @@ uint32_t predict_modular_seed_bias(const int32_t *features, size_t n_feat,
 int32_t leaky_relu_s3_scalar(int32_t x);
 void    leaky_relu_s3_vec(const int32_t *in, int32_t *out, size_t n);
 
+/*
+ * Produto Geometrico de Clifford Deslocado (CliffordNet, arXiv:2601.06793v2)
+ * fundido em registradores AVX1 (zero copia/torch.roll, zero malloc):
+ *   out_dot[c]   = leaky_relu_s3(h[c] * ctx[(c + shift) % D])
+ *   out_wedge[c] = h[c] * ctx[(c + shift) % D] - ctx[c] * h[(c + shift) % D]
+ * Espelho exato das provas em MiniJax.cliffordWedge / MiniJax.cliffordInner.
+ */
+void clifford_interact_f32(const float *h, const float *ctx,
+                           size_t D, size_t shift,
+                           float *out_dot, float *out_wedge);
+
 #endif /* SPECTRAL_PROJ_H */

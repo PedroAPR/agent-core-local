@@ -81,3 +81,45 @@ void leaky_relu_s3_vec(const int32_t *in, int32_t *out, size_t n) {
         out[i] = leaky_relu_s3_scalar(in[i]);
     }
 }
+
+void clifford_interact_f32(const float *h, const float *ctx,
+                           size_t D, size_t shift,
+                           float *out_dot, float *out_wedge) {
+    if (!h || !ctx || !out_dot || !out_wedge || D == 0U) return;
+    size_t s = shift % D;
+    size_t split = D - s;
+    size_t i = 0U;
+
+#ifdef __AVX__
+    const __m256 v_alpha = _mm256_set1_ps(0.125f);
+    for (; i + 8U <= split; i += 8U) {
+        __m256 vh  = _mm256_loadu_ps(h + i);
+        __m256 vc  = _mm256_loadu_ps(ctx + i);
+        __m256 vhs = _mm256_loadu_ps(h + i + s);
+        __m256 vcs = _mm256_loadu_ps(ctx + i + s);
+
+        __m256 hc  = _mm256_mul_ps(vh, vcs);
+        __m256 ch  = _mm256_mul_ps(vc, vhs);
+        __m256 w   = _mm256_sub_ps(hc, ch);
+        __m256 d   = _mm256_max_ps(hc, _mm256_mul_ps(hc, v_alpha));
+
+        _mm256_storeu_ps(out_dot + i, d);
+        _mm256_storeu_ps(out_wedge + i, w);
+    }
+#endif
+    for (; i < split; ++i) {
+        float hc = h[i] * ctx[i + s];
+        float ch = ctx[i] * h[i + s];
+        float ds = hc * 0.125f;
+        out_dot[i]   = (hc > ds) ? hc : ds;
+        out_wedge[i] = hc - ch;
+    }
+    for (; i < D; ++i) {
+        size_t j = i + s - D;
+        float hc = h[i] * ctx[j];
+        float ch = ctx[i] * h[j];
+        float ds = hc * 0.125f;
+        out_dot[i]   = (hc > ds) ? hc : ds;
+        out_wedge[i] = hc - ch;
+    }
+}

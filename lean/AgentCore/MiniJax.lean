@@ -192,4 +192,53 @@ theorem leakyReluS3_mono (x y : Int) (h : x ≤ y) :
   rw [leakyReluS3_eq_max_shift, leakyReluS3_eq_max_shift]
   omega
 
+/-!
+## Produto Geométrico de Clifford Deslocado (CliffordNet, arXiv:2601.06793v2)
+
+Para vetores de canais `u, v : Nat → Int` (com dimensão `D > 0`) e shift cíclico `s`:
+  - Componente Bivetor (Wedge, reação geométrica / preservação de bordas e acentos):
+      `cliffordWedge D s u v c = u c * v ((c + s) % D) - v c * u ((c + s) % D)`
+  - Componente Escalar (Inner, difusão anisotrópica / coerência com `leakyReluS3`):
+      `cliffordInner D s u v c = leakyReluS3 (u c * v ((c + s) % D))`
+-/
+
+def cliffordWedge (D s : Nat) (u v : Nat → Int) (c : Nat) : Int :=
+  let cs := (c + s) % D
+  u c * v cs - v c * u cs
+
+def cliffordInner (D s : Nat) (u v : Nat → Int) (c : Nat) : Int :=
+  let cs := (c + s) % D
+  leakyReluS3 (u c * v cs)
+
+/-- Teorema 1 (Anulação da diagonal / energia zero no bivetor):
+    `u ∧ u = 0` para qualquer dimensão `D`, shift `s`, vetor `u` e canal `c`. -/
+theorem cliffordWedge_self_zero (D s : Nat) (u : Nat → Int) (c : Nat) :
+    cliffordWedge D s u u c = 0 := by
+  unfold cliffordWedge
+  dsimp only
+  omega
+
+/-- Teorema 2 (Antissimetria estrita do produto exterior):
+    `u ∧ v = -(v ∧ u)` para quaisquer vetores `u, v`. -/
+theorem cliffordWedge_antisym (D s : Nat) (u v : Nat → Int) (c : Nat) :
+    cliffordWedge D s u v c = - cliffordWedge D s v u c := by
+  unfold cliffordWedge
+  dsimp only
+  omega
+
+/-- Teorema 3 (Linearidade à esquerda no fator escalar):
+    `(k · u) ∧ v = k · (u ∧ v)`. -/
+theorem cliffordWedge_scale_left (D s : Nat) (k : Int) (u v : Nat → Int) (c : Nat) :
+    cliffordWedge D s (fun i => k * u i) v c = k * cliffordWedge D s u v c := by
+  unfold cliffordWedge
+  dsimp only
+  rw [Int.mul_sub, Int.mul_assoc, Int.mul_left_comm k (v c)]
+
+/-- Teorema 4 (Coerência nula para entrada nula):
+    `cliffordInner D s 0 v c = 0`. -/
+theorem cliffordInner_zero_left (D s : Nat) (v : Nat → Int) (c : Nat) :
+    cliffordInner D s (fun _ => 0) v c = 0 := by
+  unfold cliffordInner
+  simp [leakyReluS3_zero]
+
 end AgentCore.MiniJax

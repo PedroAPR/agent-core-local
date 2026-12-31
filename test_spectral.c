@@ -53,6 +53,23 @@ int main(void) {
     printf("leaky_relu_s3 (AVX1 vpsrad+vpmaxsd): [-1000,-9,-8,-1,0,8] -> [%d,%d,%d,%d,%d,%d]\n",
            l_out[1], l_out[3], l_out[4], l_out[5], l_out[6], l_out[9]);
 
+    /* Teste do Produto Geometrico de Clifford Deslocado (AVX1 fundido em registradores) */
+    float ch[16], cc[16], d_uv[16], w_uv[16], d_vu[16], w_vu[16], d_uu[16], w_uu[16];
+    for (int i = 0; i < 16; ++i) {
+        ch[i] = (float)(i - 7) * 0.5f;
+        cc[i] = (float)((i * 3 + 1) % 11 - 5) * 0.25f;
+    }
+    clifford_interact_f32(ch, ch, 16U, 3U, d_uu, w_uu);
+    clifford_interact_f32(ch, cc, 16U, 3U, d_uv, w_uv);
+    clifford_interact_f32(cc, ch, 16U, 3U, d_vu, w_vu);
+    for (int i = 0; i < 16; ++i) {
+        /* Teorema 1 (MiniJax.cliffordWedge_self_zero): u ^ u == 0 */
+        assert(w_uu[i] == 0.0f);
+        /* Teorema 2 (MiniJax.cliffordWedge_antisym): u ^ v == -(v ^ u) */
+        assert((w_uv[i] + w_vu[i]) > -1e-6f && (w_uv[i] + w_vu[i]) < 1e-6f);
+    }
+    printf("clifford_interact_f32 (AVX1 fundido, D=16, s=3): u^u=0 e u^v=-(v^u) OK!\n");
+
     printf("TODOS OS TESTES ESPECTRAIS/MODULARES PASSARAM!\n");
     return 0;
 }
