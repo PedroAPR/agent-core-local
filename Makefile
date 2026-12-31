@@ -48,8 +48,8 @@ $(WATCHER): step.c checkpoint.c local_index.c agent_watcher.c $(HDRS) local_inde
 $(SPEC_TEST): spectral_proj.c test_spectral.c spectral_proj.h
 	$(CC) $(CFLAGS) spectral_proj.c test_spectral.c -o $(SPEC_TEST)
 
-$(OCR_TEST): ocr_engine.c test_ocr_engine.c ocr_engine.h
-	$(CC) $(CFLAGS_XEON) ocr_engine.c test_ocr_engine.c -o $(OCR_TEST) $(LDLIBS_MATH)
+$(OCR_TEST): ocr_engine.c spectral_proj.c test_ocr_engine.c ocr_engine.h spectral_proj.h
+	$(CC) $(CFLAGS_XEON) ocr_engine.c spectral_proj.c test_ocr_engine.c -o $(OCR_TEST) $(LDLIBS_MATH)
 
 $(KG_TEST): step.c checkpoint.c local_index.c mini_kg.c test_mini_kg.c $(HDRS) local_index.h mini_kg.h
 	$(CC) $(CFLAGS_XEON) step.c checkpoint.c local_index.c mini_kg.c test_mini_kg.c -o $(KG_TEST) $(LDLIBS_MATH)

@@ -25,20 +25,24 @@ def NUM_BASES : Nat := 73    -- 70 originais + '(', ')', '/'
 def NUM_DIACRITICS : Nat := 6
 def NUM_GLYPHS : Nat := 95
 
-/-- Parâmetros `int8` da Mini-Diffusion (conv 2→16 3×3 + 16→16 3×3 + 16→1 3×3 + biases). -/
+/-- Parâmetros `int8` da Mini-Diffusion (conv 2→16 3×3 + 16→16 3×3 + 16→1 3×3 + biases = 2.769 B). -/
 def MINI_DIFF_BYTES : Nat := (2 * 16 * 9 + 16) + (16 * 16 * 9 + 16) + (16 * 1 * 9 + 1)
 
-/-- Parâmetros `int8` da Mini-CNN 6×6 (conv 1→16 + 16→32 + 32→24 + cabeça base 864→73 + cabeça diacrítico 600→6). -/
-def MINI_CNN_BYTES : Nat :=
-  (1 * 16 * 9 + 16) + (16 * 32 * 9 + 32) + (32 * 24 * 9 + 24) +
-  (6 * 6 * 24 * NUM_BASES + NUM_BASES) + ((2 * 6 * 24 + 2 * 6 * 24 + 24) * NUM_DIACRITICS + NUM_DIACRITICS)
+/-- Parâmetros `int8` de 1 bloco CliffordNet-Micro (D=32, shifts={1,2,4}, sem FFN = 9.984 B). -/
+def CLIFFORD_BLK_BYTES : Nat :=
+  (32 * 32 + 32) + 2 * (3 * 3 * 32 + 32) + (192 * 32 + 32) + (64 * 32 + 32) + 32
 
-def TOTAL_MODEL_BYTES : Nat := MINI_DIFF_BYTES + MINI_CNN_BYTES
+/-- Parâmetros `int8` do Clifford-OCR No-FFN (stem 1→16→32 + 2 blocos Clifford + cabeças 128→73 e 96→6 = 34.767 B). -/
+def CLIFFORD_OCR_BYTES : Nat :=
+  (1 * 16 * 9 + 16) + (16 * 32 * 9 + 32) + 2 * CLIFFORD_BLK_BYTES +
+  (128 * NUM_BASES + NUM_BASES) + (96 * NUM_DIACRITICS + NUM_DIACRITICS)
+
+def TOTAL_MODEL_BYTES : Nat := MINI_DIFF_BYTES + CLIFFORD_OCR_BYTES
 def XEON_IVY_L2_BYTES : Nat := 262144  -- 256 KB por núcleo (Xeon E3-1270 v2)
 
-/-- Prova formal: o motor completo (Mini-Diffusion 2.769 B + Mini-CNN 78.487 B = 81.256 B = 79,35 KB)
-    cabe com folga na cache L2 de 256 KB por núcleo do Xeon E3-1270 v2. -/
-theorem model_fits_xeon_l2 : TOTAL_MODEL_BYTES = 81256 ∧ TOTAL_MODEL_BYTES < XEON_IVY_L2_BYTES := by
+/-- Prova formal: o motor híbrido completo (Mini-Diffusion 2.769 B + Clifford-OCR 34.767 B = 37.536 B = 36,66 KB)
+    cabe com enorme folga na cache L2 de 256 KB por núcleo do Xeon E3-1270 v2. -/
+theorem model_fits_xeon_l2 : TOTAL_MODEL_BYTES = 37536 ∧ TOTAL_MODEL_BYTES < XEON_IVY_L2_BYTES := by
   decide
 
 /-! ## 2. Máquina de Estados SOA com Checagem Obrigatória de OCR -/

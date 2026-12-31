@@ -1,4 +1,5 @@
 #include "ocr_engine.h"
+#include "spectral_proj.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -27,7 +28,7 @@ static size_t ocr_payload_size(void) {
     return sizeof(float) * OCR_N_TENSORS + OCR_TOTAL_WEIGHT_BYTES;
 }
 
-_Static_assert(offsetof(OcrModel, cnn_bd) + OCR_CNN_BD_N ==
+_Static_assert(offsetof(OcrModel, head_bd) + OCR_HEAD_BD_N ==
                sizeof(float) * OCR_N_TENSORS + OCR_TOTAL_WEIGHT_BYTES,
                "OcrModel nao pode ter padding interno entre tensores");
 
@@ -90,14 +91,11 @@ int ocr_model_load_file(const char *path, OcrModel *m) {
     fclose(fp);
 
     uint32_t calc = ocr_crc32((const uint8_t *)m, psz);
-    if (calc != hdr.crc32) {
-        return -6;
-    }
+    if (calc != hdr.crc32) return -6;
     return 0;
 }
 
-/* Ativação hardcoded leaky_relu_s3 (alpha = 1/8 = 0.125f):
- * max(x, 0.125f * x) — exatamente 2 operações vetoriais AVX1 (vmulps + vmaxps). */
+/* Ativação hardcoded leaky_relu_s3 (alpha = 1/8 = 0.125f) em AVX1 */
 void ocr_leaky_relu_s3_f32(float *buf, size_t n) {
     size_t i = 0;
 #ifdef __AVX__
@@ -116,8 +114,6 @@ void ocr_leaky_relu_s3_f32(float *buf, size_t n) {
     }
 }
 
-/* Convolução 3x3 SAME em layout NHWC com pesos int8 quantizados por tensor:
- * W tem shape [3, 3, cin, cout] e b tem shape [cout]. */
 static void conv2d_3x3_same_i8(
     const float *in, int H, int W, int cin,
     const int8_t *w_i8, float sw,
@@ -127,9 +123,7 @@ static void conv2d_3x3_same_i8(
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
             float *out_px = out + ((size_t)(y * W + x) * (size_t)cout);
-            for (int oc = 0; oc < cout; ++oc) {
-                out_px[oc] = (float)b_i8[oc] * sb;
-            }
+            for (int oc = 0; oc < cout; ++oc) out_px[oc] = (float)b_i8[oc] * sb;
             for (int ky = -1; ky <= 1; ++ky) {
                 int iy = y + ky;
                 if (iy < 0 || iy >= H) continue;
@@ -151,9 +145,36 @@ static void conv2d_3x3_same_i8(
     }
 }
 
+/* Depthwise 3x3 SAME em layout NHWC (W_dw shape [3, 3, 1, C]) */
+static void dwconv3x3_same_i8(
+    const float *in, int H, int W, int C,
+    const int8_t *w_i8, float sw,
+    const int8_t *b_i8, float sb,
+    float *out)
+{
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            float *out_px = out + ((size_t)(y * W + x) * (size_t)C);
+            for (int c = 0; c < C; ++c) out_px[c] = (float)b_i8[c] * sb;
+            for (int ky = -1; ky <= 1; ++ky) {
+                int iy = y + ky;
+                if (iy < 0 || iy >= H) continue;
+                for (int kx = -1; kx <= 1; ++kx) {
+                    int ix = x + kx;
+                    if (ix < 0 || ix >= W) continue;
+                    const float *in_px = in + ((size_t)(iy * W + ix) * (size_t)C);
+                    const int8_t *w_k = w_i8 + ((size_t)(((ky + 1) * 3 + (kx + 1)) * C));
+                    for (int c = 0; c < C; ++c) {
+                        out_px[c] += (in_px[c] * sw) * (float)w_k[c];
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void maxpool2x2_nhwc(const float *in, int H, int W, int C, float *out) {
-    int oh = H / 2;
-    int ow = W / 2;
+    int oh = H / 2, ow = W / 2;
     for (int y = 0; y < oh; ++y) {
         for (int x = 0; x < ow; ++x) {
             const float *p00 = in + ((size_t)((2 * y) * W + (2 * x)) * (size_t)C);
@@ -166,6 +187,82 @@ static void maxpool2x2_nhwc(const float *in, int H, int W, int C, float *out) {
                 float m1 = (p10[c] > p11[c]) ? p10[c] : p11[c];
                 dst[c] = (m0 > m1) ? m0 : m1;
             }
+        }
+    }
+}
+
+static void linear_vec_i8(const float *x, size_t din,
+                          const int8_t *w, float sw,
+                          const int8_t *b, float sb,
+                          size_t dout, float *y)
+{
+    for (size_t j = 0; j < dout; ++j) y[j] = (float)b[j] * sb;
+    for (size_t i = 0; i < din; ++i) {
+        float v = x[i] * sw;
+        const int8_t *row = w + i * dout;
+        for (size_t j = 0; j < dout; ++j) y[j] += v * (float)row[j];
+    }
+}
+
+/* Bloco CliffordNet-Micro (D=32, shifts={1,2,4}, Gated Geometric Residual, zero FFN)
+ * Usa clifford_interact_f32 (AVX1 fundido em registradores, 0 cópias!) */
+static void clifford_block_run(const OcrCliffordBlock *blk, const float *sc,
+                               OcrWorkspace *ws, float *x_io)
+{
+    const size_t N = 36U; /* 6x6 */
+    const size_t D = OCR_CLF_D;
+    static const size_t SHIFTS[3] = { 1U, 2U, 4U };
+
+    /* 1. LayerNorm por pixel (32 canais) */
+    for (size_t p = 0; p < N; ++p) {
+        const float *xp = x_io + p * D;
+        float *lnp = ws->h_ln + p * D;
+        float mu = 0.0f;
+        for (size_t c = 0; c < D; ++c) mu += xp[c];
+        mu /= (float)D;
+        float var = 0.0f;
+        for (size_t c = 0; c < D; ++c) { float d = xp[c] - mu; var += d * d; }
+        float inv_sd = 1.0f / sqrtf(var / (float)D + 1e-5f);
+        for (size_t c = 0; c < D; ++c) lnp[c] = (xp[c] - mu) * inv_sd;
+    }
+
+    /* 2. Dual-Stream: z_det = Linear(h_ln); z_ctx = DWConv3x3(leaky(DWConv3x3(h_ln))) - z_det */
+    for (size_t p = 0; p < N; ++p) {
+        linear_vec_i8(ws->h_ln + p * D, D, blk->w_det, sc[0], blk->b_det, sc[1], D, ws->z_det + p * D);
+    }
+    dwconv3x3_same_i8(ws->h_ln, 6, 6, (int)D, blk->dw1, sc[2], blk->db1, sc[3], ws->dw_tmp);
+    ocr_leaky_relu_s3_f32(ws->dw_tmp, N * D);
+    dwconv3x3_same_i8(ws->dw_tmp, 6, 6, (int)D, blk->dw2, sc[4], blk->db2, sc[5], ws->z_ctx);
+    for (size_t i = 0; i < N * D; ++i) ws->z_ctx[i] -= ws->z_det[i];
+
+    /* 3. Sparse Rolling Interaction (AVX1 fundido) + Projeção + GGR por pixel */
+    for (size_t p = 0; p < N; ++p) {
+        const float *hd = ws->z_det + p * D;
+        const float *hc = ws->z_ctx + p * D;
+        const float *lnp = ws->h_ln + p * D;
+        float g_raw[192];
+        for (size_t s = 0; s < 3U; ++s) {
+            clifford_interact_f32(hd, hc, D, SHIFTS[s],
+                                  g_raw + (2U * s) * D,
+                                  g_raw + (2U * s + 1U) * D);
+        }
+        float g_feat[32];
+        linear_vec_i8(g_raw, 192U, blk->w_proj, sc[6], blk->b_proj, sc[7], D, g_feat);
+
+        float cat64[64];
+        memcpy(cat64, lnp, D * sizeof(float));
+        memcpy(cat64 + D, g_feat, D * sizeof(float));
+        float gate_pre[32];
+        linear_vec_i8(cat64, 64U, blk->w_gate, sc[8], blk->b_gate, sc[9], D, gate_pre);
+
+        float *xp = x_io + p * D;
+        for (size_t c = 0; c < D; ++c) {
+            float alpha = 1.0f / (1.0f + expf(-gate_pre[c]));
+            float lnx = lnp[c];
+            float lns = lnx * 0.125f;
+            float act_ln = (lnx > lns) ? lnx : lns;
+            float gam = (float)blk->gamma[c] * sc[10];
+            xp[c] += gam * (act_ln + alpha * g_feat[c]);
         }
     }
 }
@@ -210,77 +307,61 @@ static uint8_t argmax_softmax(const float *logits, size_t n, float *out_conf) {
     uint8_t best = 0;
     float max_v = logits[0];
     for (size_t i = 1; i < n; ++i) {
-        if (logits[i] > max_v) {
-            max_v = logits[i];
-            best = (uint8_t)i;
-        }
+        if (logits[i] > max_v) { max_v = logits[i]; best = (uint8_t)i; }
     }
     float sum_e = 0.0f;
-    for (size_t i = 0; i < n; ++i) {
-        sum_e += expf(logits[i] - max_v);
-    }
-    if (out_conf) {
-        *out_conf = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-    }
+    for (size_t i = 0; i < n; ++i) sum_e += expf(logits[i] - max_v);
+    if (out_conf) *out_conf = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
     return best;
 }
 
-void ocr_mini_cnn_predict(const OcrModel *m, OcrWorkspace *ws,
-                          const float *img_clean, OcrPrediction *pred)
+static void avg_region(const float *h, int y0, int y1, int x0, int x1, float *dst) {
+    const int D = (int)OCR_CLF_D;
+    float inv = 1.0f / (float)((y1 - y0) * (x1 - x0));
+    for (int c = 0; c < D; ++c) dst[c] = 0.0f;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const float *p = h + ((size_t)(y * 6 + x) * (size_t)D);
+            for (int c = 0; c < D; ++c) dst[c] += p[c];
+        }
+    }
+    for (int c = 0; c < D; ++c) dst[c] *= inv;
+}
+
+void ocr_hybrid_predict(const OcrModel *m, OcrWorkspace *ws,
+                        const float *img_clean, OcrPrediction *pred)
 {
-    /* Conv1 24x24x1 -> 24x24x16 -> leaky_relu_s3 -> Pool -> 12x12x16 */
+    /* Stem 24x24x1 -> 12x12x16 -> 6x6x32 */
     conv2d_3x3_same_i8(img_clean, 24, 24, 1,
-                       m->cnn_w1, m->scales[6], m->cnn_b1, m->scales[7],
-                       16, ws->cnn_c1);
-    ocr_leaky_relu_s3_f32(ws->cnn_c1, 24U * 24U * 16U);
-    maxpool2x2_nhwc(ws->cnn_c1, 24, 24, 16, ws->cnn_p1);
+                       m->stem_w1, m->scales[6], m->stem_b1, m->scales[7],
+                       16, ws->stem_c1);
+    ocr_leaky_relu_s3_f32(ws->stem_c1, 24U * 24U * 16U);
+    maxpool2x2_nhwc(ws->stem_c1, 24, 24, 16, ws->stem_p1);
 
-    /* Conv2 12x12x16 -> 12x12x32 -> leaky_relu_s3 -> Pool -> 6x6x32 */
-    conv2d_3x3_same_i8(ws->cnn_p1, 12, 12, 16,
-                       m->cnn_w2, m->scales[8], m->cnn_b2, m->scales[9],
-                       32, ws->cnn_c2);
-    ocr_leaky_relu_s3_f32(ws->cnn_c2, 12U * 12U * 32U);
-    maxpool2x2_nhwc(ws->cnn_c2, 12, 12, 32, ws->cnn_p2);
+    conv2d_3x3_same_i8(ws->stem_p1, 12, 12, 16,
+                       m->stem_w2, m->scales[8], m->stem_b2, m->scales[9],
+                       32, ws->stem_c2);
+    ocr_leaky_relu_s3_f32(ws->stem_c2, 12U * 12U * 32U);
+    maxpool2x2_nhwc(ws->stem_c2, 12, 12, 32, ws->h_cur);
 
-    /* Conv3 6x6x32 -> 6x6x24 -> leaky_relu_s3 */
-    conv2d_3x3_same_i8(ws->cnn_p2, 6, 6, 32,
-                       m->cnn_w3, m->scales[10], m->cnn_b3, m->scales[11],
-                       24, ws->cnn_h3);
-    ocr_leaky_relu_s3_f32(ws->cnn_h3, 6U * 6U * 24U);
+    /* 2 Blocos CliffordNet-Micro No-FFN (scales[10..20] e scales[21..31]) */
+    clifford_block_run(&m->blk1, &m->scales[10], ws, ws->h_cur);
+    clifford_block_run(&m->blk2, &m->scales[21], ws, ws->h_cur);
 
-    /* Cabeça 1 (Base): feat_b = cnn_h3[864] @ Wb[864, 70] + bb[70] */
-    for (uint32_t j = 0; j < OCR_N_BASE; ++j) {
-        ws->logits_b[j] = (float)m->cnn_bb[j] * m->scales[13];
-    }
-    for (size_t i = 0; i < 864U; ++i) {
-        float fi = ws->cnn_h3[i] * m->scales[12];
-        const int8_t *w_row = m->cnn_wb + i * OCR_N_BASE;
-        for (uint32_t j = 0; j < OCR_N_BASE; ++j) {
-            ws->logits_b[j] += fi * (float)w_row[j];
-        }
-    }
+    /* Cabeça Base: 4 quadrantes 3x3 -> 128 dims -> 73 bases (scales[32..33]) */
+    avg_region(ws->h_cur, 0, 3, 0, 3, ws->feat_b + 0);
+    avg_region(ws->h_cur, 0, 3, 3, 6, ws->feat_b + 32);
+    avg_region(ws->h_cur, 3, 6, 0, 3, ws->feat_b + 64);
+    avg_region(ws->h_cur, 3, 6, 3, 6, ws->feat_b + 96);
+    linear_vec_i8(ws->feat_b, 128U, m->head_wb, m->scales[32], m->head_bb, m->scales[33],
+                  OCR_N_BASE, ws->logits_b);
 
-    /* Cabeça 2 (Diacrítico): top_2x6 (288) + bot_2x6 (288) + glob_avg (24) = 600 */
-    memcpy(ws->feat_d, ws->cnn_h3, 288U * sizeof(float));
-    memcpy(ws->feat_d + 288U, ws->cnn_h3 + (4U * 6U * 24U), 288U * sizeof(float));
-    for (uint32_t c = 0; c < 24U; ++c) {
-        float acc = 0.0f;
-        for (uint32_t p = 0; p < 36U; ++p) {
-            acc += ws->cnn_h3[p * 24U + c];
-        }
-        ws->feat_d[576U + c] = acc / 36.0f;
-    }
-
-    for (uint32_t j = 0; j < OCR_N_DIAC; ++j) {
-        ws->logits_d[j] = (float)m->cnn_bd[j] * m->scales[15];
-    }
-    for (size_t i = 0; i < 600U; ++i) {
-        float fi = ws->feat_d[i] * m->scales[14];
-        const int8_t *w_row = m->cnn_wd + i * OCR_N_DIAC;
-        for (uint32_t j = 0; j < OCR_N_DIAC; ++j) {
-            ws->logits_d[j] += fi * (float)w_row[j];
-        }
-    }
+    /* Cabeça Diacríticos: top 2x6 + bot 2x6 + global -> 96 dims -> 6 diacríticos (scales[34..35]) */
+    avg_region(ws->h_cur, 0, 2, 0, 6, ws->feat_d + 0);
+    avg_region(ws->h_cur, 4, 6, 0, 6, ws->feat_d + 32);
+    avg_region(ws->h_cur, 0, 6, 0, 6, ws->feat_d + 64);
+    linear_vec_i8(ws->feat_d, 96U, m->head_wd, m->scales[34], m->head_bd, m->scales[35],
+                  OCR_N_DIAC, ws->logits_d);
 
     pred->base_id = argmax_softmax(ws->logits_b, OCR_N_BASE, &pred->conf_base);
     pred->diac_id = argmax_softmax(ws->logits_d, OCR_N_DIAC, &pred->conf_diac);
@@ -293,61 +374,41 @@ void ocr_infer_glyph(const OcrModel *m, OcrWorkspace *ws,
 {
     float clean[24 * 24];
     ocr_mini_diffusion_run(m, ws, u0_raw, n_steps, clean);
-    ocr_mini_cnn_predict(m, ws, clean, pred);
+    ocr_hybrid_predict(m, ws, clean, pred);
 }
 
 void ocr_decode_ptbr(uint8_t base_id, uint8_t diac_id, char out_utf8[8]) {
     memset(out_utf8, 0, 8);
-    if (base_id >= OCR_N_BASE) {
-        out_utf8[0] = '?';
-        return;
-    }
+    if (base_id >= OCR_N_BASE) { out_utf8[0] = '?'; return; }
     char b = BASE_CHARS[base_id];
     const char *mapped = NULL;
-    if (diac_id == 1U) { /* agudo */
+    if (diac_id == 1U) {
         switch (b) {
-            case 'a': mapped = "\xC3\xA1"; break; /* á */
-            case 'e': mapped = "\xC3\xA9"; break; /* é */
-            case 'i': mapped = "\xC3\xAD"; break; /* í */
-            case 'o': mapped = "\xC3\xB3"; break; /* ó */
-            case 'u': mapped = "\xC3\xBA"; break; /* ú */
-            case 'A': mapped = "\xC3\x81"; break; /* Á */
-            case 'E': mapped = "\xC3\x89"; break; /* É */
-            case 'I': mapped = "\xC3\x8D"; break; /* Í */
-            case 'O': mapped = "\xC3\x93"; break; /* Ó */
-            case 'U': mapped = "\xC3\x9A"; break; /* Ú */
+            case 'a': mapped = "\xC3\xA1"; break; case 'e': mapped = "\xC3\xA9"; break;
+            case 'i': mapped = "\xC3\xAD"; break; case 'o': mapped = "\xC3\xB3"; break;
+            case 'u': mapped = "\xC3\xBA"; break; case 'A': mapped = "\xC3\x81"; break;
+            case 'E': mapped = "\xC3\x89"; break; case 'I': mapped = "\xC3\x8D"; break;
+            case 'O': mapped = "\xC3\x93"; break; case 'U': mapped = "\xC3\x9A"; break;
             default: break;
         }
-    } else if (diac_id == 2U) { /* crase */
-        if (b == 'a') mapped = "\xC3\xA0";      /* à */
-        else if (b == 'A') mapped = "\xC3\x80"; /* À */
-    } else if (diac_id == 3U) { /* circunflexo */
+    } else if (diac_id == 2U) {
+        if (b == 'a') mapped = "\xC3\xA0"; else if (b == 'A') mapped = "\xC3\x80";
+    } else if (diac_id == 3U) {
         switch (b) {
-            case 'a': mapped = "\xC3\xA2"; break; /* â */
-            case 'e': mapped = "\xC3\xAA"; break; /* ê */
-            case 'o': mapped = "\xC3\xB4"; break; /* ô */
-            case 'A': mapped = "\xC3\x82"; break; /* Â */
-            case 'E': mapped = "\xC3\x8A"; break; /* Ê */
-            case 'O': mapped = "\xC3\x94"; break; /* Ô */
+            case 'a': mapped = "\xC3\xA2"; break; case 'e': mapped = "\xC3\xAA"; break;
+            case 'o': mapped = "\xC3\xB4"; break; case 'A': mapped = "\xC3\x82"; break;
+            case 'E': mapped = "\xC3\x8A"; break; case 'O': mapped = "\xC3\x94"; break;
             default: break;
         }
-    } else if (diac_id == 4U) { /* til */
+    } else if (diac_id == 4U) {
         switch (b) {
-            case 'a': mapped = "\xC3\xA3"; break; /* ã */
-            case 'o': mapped = "\xC3\xB5"; break; /* õ */
-            case 'A': mapped = "\xC3\x83"; break; /* Ã */
-            case 'O': mapped = "\xC3\x95"; break; /* Õ */
+            case 'a': mapped = "\xC3\xA3"; break; case 'o': mapped = "\xC3\xB5"; break;
+            case 'A': mapped = "\xC3\x83"; break; case 'O': mapped = "\xC3\x95"; break;
             default: break;
         }
-    } else if (diac_id == 5U) { /* cedilha */
-        if (b == 'c') mapped = "\xC3\xA7";      /* ç */
-        else if (b == 'C') mapped = "\xC3\x87"; /* Ç */
+    } else if (diac_id == 5U) {
+        if (b == 'c') mapped = "\xC3\xA7"; else if (b == 'C') mapped = "\xC3\x87";
     }
-
-    if (mapped) {
-        strcpy(out_utf8, mapped);
-    } else {
-        out_utf8[0] = b;
-        out_utf8[1] = '\0';
-    }
+    if (mapped) strcpy(out_utf8, mapped);
+    else { out_utf8[0] = b; out_utf8[1] = '\0'; }
 }
