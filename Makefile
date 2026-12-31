@@ -13,14 +13,15 @@ TG_TEST     := test_telegram
 IDX_TEST    := test_index
 WATCHER     := agent_watcher
 SPEC_TEST   := test_spectral
+OCR_TEST    := test_ocr_engine
 SRCS        := step.c checkpoint.c main.c
 HDRS        := contracts.h core_layout.h
 TG_HDRS     := $(HDRS) telegram_adapter.h local_index.h
 LAKE        := $(HOME)/.elan/bin/lake
 
-.PHONY: all test test-index test-tg test-watcher test-spectral sync-drive lean diff-test bench verify-isa clean
+.PHONY: all test test-index test-tg test-watcher test-spectral test-ocr sync-drive lean diff-test bench verify-isa clean
 
-all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) $(WATCHER) $(SPEC_TEST)
+all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) $(WATCHER) $(SPEC_TEST) $(OCR_TEST)
 
 $(TARGET): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(SRCS) -o $(TARGET)
@@ -46,6 +47,9 @@ $(WATCHER): step.c checkpoint.c local_index.c agent_watcher.c $(HDRS) local_inde
 $(SPEC_TEST): spectral_proj.c test_spectral.c spectral_proj.h
 	$(CC) $(CFLAGS) spectral_proj.c test_spectral.c -o $(SPEC_TEST)
 
+$(OCR_TEST): ocr_engine.c test_ocr_engine.c ocr_engine.h
+	$(CC) $(CFLAGS_XEON) ocr_engine.c test_ocr_engine.c -o $(OCR_TEST) $(LDLIBS_MATH)
+
 test: $(TARGET)
 	./$(TARGET)
 
@@ -54,6 +58,9 @@ test-index: $(IDX_TEST)
 
 test-spectral: $(SPEC_TEST)
 	./$(SPEC_TEST)
+
+test-ocr: $(OCR_TEST)
+	./$(OCR_TEST)
 
 test-watcher: $(WATCHER) $(TG_CLI)
 	rm -rf /tmp/watcher_inbox /tmp/watcher.snap /tmp/watcher.snap.idx
@@ -95,16 +102,22 @@ diff-test: $(DIFF_C) lean
 bench: $(BENCH_AVX1)
 	./$(BENCH_AVX1)
 
-verify-isa: $(BENCH_AVX1)
+verify-isa: $(BENCH_AVX1) $(OCR_TEST)
 	@echo "Verificando ausencia de instrucoes AVX2/FMA/AVX512 em step_working..."
 	@if objdump -d --disassemble=step_working $(BENCH_AVX1) | grep -E "ymm|zmm|vfmadd|vfmsub|vfnmadd"; then \
 		echo "ERRO: instrucao fora do envelope Ivy Bridge detectada!"; exit 1; \
 	else \
-		echo "ISA OK: apenas instrucoes VEX 128-bit/SSE4.1 compativeis com Xeon E3-1270 v2 (Ivy Bridge)!"; \
+		echo "ISA OK (step_working): apenas VEX 128-bit/SSE4.1 compativeis com Xeon E3-1270 v2!"; \
+	fi
+	@echo "Verificando ausencia de FMA/AVX512 em ocr_engine..."
+	@if objdump -d $(OCR_TEST) | grep -E "zmm|vfmadd|vfmsub|vfnmadd|vfnmsub"; then \
+		echo "ERRO: instrucao FMA/AVX512 detectada em ocr_engine!"; exit 1; \
+	else \
+		echo "ISA OK (ocr_engine): AVX1 float32 limpo (0 FMA, 0 AVX-512), compativel com Xeon Ivy Bridge!"; \
 	fi
 
 clean:
-	rm -f $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) \
+	rm -f $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) $(WATCHER) $(SPEC_TEST) $(OCR_TEST) \
 	      /tmp/agent_passo1.snap /tmp/agent_passo1.snap.tmp \
 	      /tmp/agent_tg_e2e.snap /tmp/agent_tg_e2e.snap.tmp \
 	      /tmp/agent_tg_e2e.snap.idx /tmp/agent_tg_e2e.snap.idx.tmp \
