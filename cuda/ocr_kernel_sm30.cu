@@ -305,12 +305,13 @@ __global__ void k_ocr_hybrid_batch_sm30(
  * Cada thread (1 thread = 1 palavra contígua de até 64 caracteres) resolve a DP exata
  * usando os Top-4 logits da GPU + tabela c_bigram[74*74] em __constant__ memory.
  */
+#define VIT_BEAM 6U
 __global__ void k_viterbi_words_sm30(
     const uint32_t * __restrict__ word_starts, /* [N_words] */
     const uint32_t * __restrict__ word_lens,   /* [N_words] */
     uint32_t                      n_words,
-    const uint8_t  * __restrict__ top4_id,     /* [N_glyphs * 4] */
-    const float    * __restrict__ top4_val,    /* [N_glyphs * 4] */
+    const uint8_t  * __restrict__ topk_id,     /* [N_glyphs * VIT_BEAM] */
+    const float    * __restrict__ topk_val,    /* [N_glyphs * VIT_BEAM] */
     uint8_t        * __restrict__ out_base,    /* [N_glyphs] */
     float                         lambda_bi)
 {
@@ -322,25 +323,25 @@ __global__ void k_viterbi_words_sm30(
     if (len == 0) return;
     if (len > 64U) len = 64U;
 
-    float dp_prev[4], dp_cur[4];
-    uint8_t backptr[64][4];
+    float dp_prev[VIT_BEAM], dp_cur[VIT_BEAM];
+    uint8_t backptr[64][VIT_BEAM];
 
-    for (int k = 0; k < 4; ++k) {
-        uint8_t cid = top4_id[start * 4U + k];
+    for (uint32_t k = 0; k < VIT_BEAM; ++k) {
+        uint8_t cid = topk_id[start * VIT_BEAM + k];
         float bi = (float)c_bigram[BOS_ID * BIGRAM_DIM + cid] * (1.0f / 16.0f);
-        dp_prev[k] = top4_val[start * 4U + k] + lambda_bi * bi;
+        dp_prev[k] = topk_val[start * VIT_BEAM + k] + lambda_bi * bi;
         backptr[0][k] = 0;
     }
 
     for (uint32_t t = 1; t < len; ++t) {
         uint32_t g = start + t;
-        for (int k = 0; k < 4; ++k) {
-            uint8_t cid = top4_id[g * 4U + k];
-            float emit  = top4_val[g * 4U + k];
+        for (uint32_t k = 0; k < VIT_BEAM; ++k) {
+            uint8_t cid = topk_id[g * VIT_BEAM + k];
+            float emit  = topk_val[g * VIT_BEAM + k];
             float best_s = -1e30f;
             uint8_t best_p = 0;
-            for (int p = 0; p < 4; ++p) {
-                uint8_t pid = top4_id[(g - 1U) * 4U + p];
+            for (uint32_t p = 0; p < VIT_BEAM; ++p) {
+                uint8_t pid = topk_id[(g - 1U) * VIT_BEAM + p];
                 float trans = (float)c_bigram[(uint32_t)pid * BIGRAM_DIM + cid] * (1.0f / 16.0f);
                 float sc = dp_prev[p] + emit + lambda_bi * trans;
                 if (sc > best_s) { best_s = sc; best_p = (uint8_t)p; }
@@ -348,20 +349,19 @@ __global__ void k_viterbi_words_sm30(
             dp_cur[k] = best_s;
             backptr[t][k] = best_p;
         }
-        for (int k = 0; k < 4; ++k) dp_prev[k] = dp_cur[k];
+        for (uint32_t k = 0; k < VIT_BEAM; ++k) dp_prev[k] = dp_cur[k];
     }
 
-    /* Backtrack do melhor caminho */
-    int best_k = 0;
+    uint32_t best_k = 0;
     float best_end = dp_prev[0];
-    for (int k = 1; k < 4; ++k) {
+    for (uint32_t k = 1; k < VIT_BEAM; ++k) {
         if (dp_prev[k] > best_end) { best_end = dp_prev[k]; best_k = k; }
     }
-    int cur_k = best_k;
+    uint32_t cur_k = best_k;
     for (int t = (int)len - 1; t >= 0; --t) {
         uint32_t g = start + (uint32_t)t;
-        out_base[g] = top4_id[g * 4U + cur_k];
-        cur_k = (int)backptr[t][cur_k];
+        out_base[g] = topk_id[g * VIT_BEAM + cur_k];
+        cur_k = (uint32_t)backptr[t][cur_k];
     }
 }
 
@@ -387,15 +387,15 @@ static void init_bigram_table(int8_t tbl[BIGRAM_DIM * BIGRAM_DIM]) {
             int b_upp = (b >= 36 && b <= 61);
             int b_pun = (b >= 62);
             int score = 0;
-            if (a_low && b_low) score = +12;      /* minúscula -> minúscula: natural */
-            else if (a_upp && b_low) score = +10; /* Início capitalizado: natural */
-            else if (a_dig && b_dig) score = +12; /* número -> número: natural */
-            else if (a_low && b_dig) score = -48; /* minúscula -> dígito (ex: m0del): penalidade forte! */
-            else if (a_dig && b_low) score = -32; /* dígito -> minúscula (ex: 0f): penalidade! */
-            else if (a_low && b_upp) score = -40; /* minúscula -> MAIÚSCULA (ex: IearnIng, gIobaI): penalidade! */
-            else if (a_upp && b_upp) score = -8;  /* siglas existem, mas mais raras que TitleCase */
-            else if (a_low && b_pun) score = -14; /* pontuação no meio de palavra (ex: t) -> o) */
-            else if (a_pun && b_low) score = -22;
+            if (a_low && b_low) score = +16;      /* minúscula -> minúscula: natural */
+            else if (a_upp && b_low) score = +12; /* Início capitalizado: natural */
+            else if (a_dig && b_dig) score = +14; /* número -> número: natural */
+            else if (a_low && b_dig) score = -58; /* minúscula -> dígito (m0del): penalidade severa */
+            else if (a_dig && b_low) score = -44; /* dígito -> minúscula (0f): penalidade severa */
+            else if (a_low && b_upp) score = -54; /* minúscula -> MAIÚSCULA (IearnIng, gIobaI): penalidade severa */
+            else if (a_upp && b_upp) score = -10;
+            else if (a_low && b_pun) score = -28; /* pontuação no meio de palavra (t) -> o) */
+            else if (a_pun && b_low) score = -36;
             tbl[a * BIGRAM_DIM + b] = (int8_t)score;
         }
     }
@@ -615,28 +615,28 @@ static int run_batch_raw_mode(const char *in_path, const char *out_path, int tta
         free(uncertain);
     }
 
-    /* Extrai Top-4 candidatos base + argmax diacrítico */
-    uint8_t *h_top4_id  = (uint8_t *)malloc(n_total * 4U);
-    float   *h_top4_val = (float *)malloc(n_total * 4U * sizeof(float));
+    /* Extrai Top-6 candidatos base + argmax diacrítico */
+    uint8_t *h_top4_id  = (uint8_t *)malloc(n_total * VIT_BEAM);
+    float   *h_top4_val = (float *)malloc(n_total * VIT_BEAM * sizeof(float));
     uint8_t *h_raw_b    = (uint8_t *)malloc(n_total);
 
     for (size_t g = 0; g < n_total; ++g) {
         const float *lb = all_lb + g * OCR_N_BASE;
-        uint8_t tids[4] = {0, 0, 0, 0};
-        float   tvals[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+        uint8_t tids[VIT_BEAM]  = {0, 0, 0, 0, 0, 0};
+        float   tvals[VIT_BEAM] = {-1e30f, -1e30f, -1e30f, -1e30f, -1e30f, -1e30f};
         for (uint32_t j = 0; j < OCR_N_BASE; ++j) {
             float v = lb[j];
-            for (int k = 0; k < 4; ++k) {
+            for (int k = 0; k < (int)VIT_BEAM; ++k) {
                 if (v > tvals[k]) {
-                    for (int m = 3; m > k; --m) { tvals[m] = tvals[m - 1]; tids[m] = tids[m - 1]; }
+                    for (int m = (int)VIT_BEAM - 1; m > k; --m) { tvals[m] = tvals[m - 1]; tids[m] = tids[m - 1]; }
                     tvals[k] = v; tids[k] = (uint8_t)j;
                     break;
                 }
             }
         }
-        for (int k = 0; k < 4; ++k) {
-            h_top4_id[g * 4U + k]  = tids[k];
-            h_top4_val[g * 4U + k] = tvals[k];
+        for (uint32_t k = 0; k < VIT_BEAM; ++k) {
+            h_top4_id[g * VIT_BEAM + k]  = tids[k];
+            h_top4_val[g * VIT_BEAM + k] = tvals[k];
         }
         h_raw_b[g] = tids[0];
 
@@ -669,18 +669,18 @@ static int run_batch_raw_mode(const char *in_path, const char *out_path, int tta
         float    *d_t4val = NULL;
         CUDA_CHECK(cudaMalloc(&d_ws_arr,  n_words * sizeof(uint32_t)));
         CUDA_CHECK(cudaMalloc(&d_wl_arr,  n_words * sizeof(uint32_t)));
-        CUDA_CHECK(cudaMalloc(&d_t4id,    n_total * 4U));
-        CUDA_CHECK(cudaMalloc(&d_t4val,   n_total * 4U * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_t4id,    n_total * VIT_BEAM));
+        CUDA_CHECK(cudaMalloc(&d_t4val,   n_total * VIT_BEAM * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_vit_out, n_total));
 
         CUDA_CHECK(cudaMemcpy(d_ws_arr, w_starts,   n_words * sizeof(uint32_t), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_wl_arr, w_lens,     n_words * sizeof(uint32_t), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_t4id,   h_top4_id,  n_total * 4U, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_t4val,  h_top4_val, n_total * 4U * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_t4id,   h_top4_id,  n_total * VIT_BEAM, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_t4val,  h_top4_val, n_total * VIT_BEAM * sizeof(float), cudaMemcpyHostToDevice));
 
         uint32_t threads = 128U;
         uint32_t blocks  = (n_words + threads - 1U) / threads;
-        k_viterbi_words_sm30<<<blocks, threads>>>(d_ws_arr, d_wl_arr, n_words, d_t4id, d_t4val, d_vit_out, 0.75f);
+        k_viterbi_words_sm30<<<blocks, threads>>>(d_ws_arr, d_wl_arr, n_words, d_t4id, d_t4val, d_vit_out, 1.05f);
         CUDA_CHECK(cudaDeviceSynchronize());
 
         uint8_t *h_vit = (uint8_t *)malloc(n_total);

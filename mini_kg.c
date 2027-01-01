@@ -122,6 +122,32 @@ static const char *kg_basename(const char *path) {
     return s ? (s + 1) : path;
 }
 
+static int kg_is_stopword(const char *w) {
+    static const char *const STOPWORDS[] = {
+        /* EN stopwords (>= 4 chars) */
+        "that","this","with","from","have","been","were","will","would","could","should",
+        "their","there","these","those","them","they","than","then","into","over","under",
+        "also","only","such","more","most","some","many","much","very","well","even","just",
+        "both","each","other","another","about","after","before","between","through","during",
+        "where","when","while","which","what","whose","whom","does","done","being","using",
+        "used","uses","make","made","like","same","well","here","your","ours","into","onto",
+        "upon","within","without","across","along","toward","towards","however","therefore",
+        "thus","hence","still","since","because","although","though","rather","either","neither",
+        "first","second","third","last","next","part","case","work","works","show","shows",
+        /* PT-BR stopwords (>= 4 chars) */
+        "para","como","mais","menos","pelo","pela","pelos","pelas","esta","este","esto",
+        "esse","essa","isso","aqui","onde","quando","como","porque","pois","tambem","muito",
+        "muita","todos","todas","tudo","cada","outro","outra","entre","sobre","apos","antes",
+        "ainda","agora","entao","assim","pode","podem","foram","sendo","tendo","fazer","feito",
+        "pagina","paginas","estado","total","dados","texto","arquivo","saida","teste",
+        NULL
+    };
+    for (size_t i = 0U; STOPWORDS[i] != NULL; ++i) {
+        if (strcmp(w, STOPWORDS[i]) == 0) return 1;
+    }
+    return 0;
+}
+
 int mini_kg_ingest_from_index(MiniKg *kg, const LocalIndex *idx,
                               AgentArena *arena, uint32_t doc_id) {
     if (!kg || !idx || doc_id == 0U || doc_id > idx->doc_count) return -1;
@@ -131,24 +157,25 @@ int mini_kg_ingest_from_index(MiniKg *kg, const LocalIndex *idx,
     uint32_t doc_node = mini_kg_add_node(kg, kg_basename(doc->path), KG_NODE_DOC, doc_id);
     if (doc_node == UINT32_MAX) return -2;
 
-    /* Seleciona ate 8 termos mais salientes deste documento no LocalIndex */
-    uint32_t ent_nodes[8];
-    uint32_t ent_tf[8];
+    /* Seleciona ate 16 termos tecnicos mais salientes (sem stopwords EN/PT-BR) */
+    uint32_t ent_nodes[16];
+    uint32_t ent_tf[16];
     uint32_t ent_n = 0U;
 
     for (uint32_t t = 0U; t < idx->term_count; ++t) {
         const IndexTerm *tm = &idx->terms[t];
         if (strlen(tm->term) < 4U) continue;
+        if (kg_is_stopword(tm->term)) continue;
         for (uint32_t p = tm->first_post; p != UINT32_MAX; p = idx->postings[p].next_post) {
             if (idx->postings[p].doc_idx != doc_idx) continue;
             uint32_t tf = idx->postings[p].tf;
             uint32_t pos = ent_n;
-            if (ent_n < 8U) {
+            if (ent_n < 16U) {
                 ent_n++;
-            } else if (tf <= ent_tf[7]) {
+            } else if (tf <= ent_tf[15]) {
                 break;
             } else {
-                pos = 7U;
+                pos = 15U;
             }
             while (pos > 0U && tf > ent_tf[pos - 1U]) {
                 ent_nodes[pos] = ent_nodes[pos - 1U];
@@ -161,7 +188,7 @@ int mini_kg_ingest_from_index(MiniKg *kg, const LocalIndex *idx,
         }
     }
 
-    uint32_t added[8];
+    uint32_t added[16];
     uint32_t added_n = 0U;
     for (uint32_t i = 0U; i < ent_n; ++i) {
         const char *term = idx->terms[ent_nodes[i]].term;

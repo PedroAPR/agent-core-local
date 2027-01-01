@@ -194,6 +194,19 @@ int main(int argc, char **argv) {
     for (uint32_t u = 0; u < KG_MAX_NODES; ++u) h_pr_norm[u] = (u < n_nodes) ? (h_pr[u] / max_pr) : 0.0f;
     CUDA_CHECK(cudaMemcpy(nxt, h_pr_norm, KG_MAX_NODES * sizeof(float), cudaMemcpyHostToDevice));
 
+    /* Se prune_thr <= 0, calcula limiar adaptativo (media - 0.15*std das arestas COOCCURS) */
+    if (prune_thr <= 0) {
+        double sum_w = 0.0; uint32_t cnt_c = 0;
+        for (uint32_t e = 0; e < n_edges; ++e) {
+            if (kg->edges[e].rel_id == KG_REL_COOCCURS && kg->edges[e].weight_q8 > 0) {
+                float br = sqrtf(fmaxf(h_pr_norm[kg->edges[e].src], 0.0f) * fmaxf(h_pr_norm[kg->edges[e].dst], 0.0f));
+                sum_w += 0.70 * (double)kg->edges[e].weight_q8 + 0.30 * (512.0 * (double)br);
+                cnt_c++;
+            }
+        }
+        prune_thr = (cnt_c > 0) ? (int)(0.92 * (sum_w / (double)cnt_c)) : 140;
+    }
+
     k_minikg_refine_edges_sm30<<<blk_e, 128>>>(d_edges, n_edges, nxt, (int16_t)prune_thr, d_boosted, d_pruned);
 
     CUDA_CHECK(cudaEventRecord(ev1));
