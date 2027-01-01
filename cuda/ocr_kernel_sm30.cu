@@ -23,7 +23,7 @@ extern "C" {
 #include "ocr_engine.h"
 }
 
-OCR_STATIC_ASSERT(sizeof(OcrModel) <= 65536U, ocrm_must_fit_kepler_constant_64kb);
+OCR_STATIC_ASSERT(sizeof(OcrModel) <= 65536U, "OcrModel deve caber nos 64 KB de __constant__ do sm_30");
 
 #define CUDA_CHECK(call) do {                                                \
     cudaError_t err__ = (call);                                              \
