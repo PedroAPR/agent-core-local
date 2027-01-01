@@ -142,7 +142,7 @@ __device__ void d_clifford_block(
         mu *= (1.0f / 32.0f);
         float var = 0.0f;
         for (int c = 0; c < D; ++c) { float d = x[c] - mu; var += d * d; }
-        float inv_sd = rsqrtf(var * (1.0f / 32.0f) + 1e-5f);
+        float inv_sd = 1.0f / sqrtf(var * (1.0f / 32.0f) + 1e-5f);
         for (int c = 0; c < D; ++c) y[c] = (x[c] - mu) * inv_sd;
     }
     __syncthreads();
@@ -771,9 +771,13 @@ int main(int argc, char **argv) {
     float *h_batch = (float *)calloc(batch_floats, sizeof(float));
     for (int g = 0; g < batch_n; ++g) {
         float *im = h_batch + (size_t)g * 576U;
+        /* Glifo 'H' nitido (evita empate de 1e-6 entre l/I/1 na barra vertical) */
         for (int y = 4; y < 20; ++y) {
-            im[y * 24 + 11] = 1.0f;
-            im[y * 24 + 12] = 1.0f;
+            im[y * 24 + 6] = 1.0f; im[y * 24 + 7] = 1.0f;
+            im[y * 24 + 16] = 1.0f; im[y * 24 + 17] = 1.0f;
+        }
+        for (int x = 6; x <= 17; ++x) {
+            im[11 * 24 + x] = 1.0f; im[12 * 24 + x] = 1.0f;
         }
     }
 
