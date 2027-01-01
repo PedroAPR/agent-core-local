@@ -65,10 +65,16 @@
 
 #define OCR_TOTAL_WEIGHT_BYTES (OCR_MINI_DIFF_BYTES + OCR_CLIFFORD_OCR_BYTES) /* 37.536 */
 
-_Static_assert(OCR_MINI_DIFF_BYTES    == 2769U,  "Mini-Diffusion deve ter exatamente 2.769 bytes int8");
-_Static_assert(OCR_CLIFFORD_BLK_BYTES == 9984U,  "Bloco CliffordNet deve ter exatamente 9.984 bytes int8");
-_Static_assert(OCR_CLIFFORD_OCR_BYTES == 34767U, "Clifford-OCR deve ter exatamente 34.767 bytes int8");
-_Static_assert(OCR_TOTAL_WEIGHT_BYTES == 37536U, "Total de pesos deve ser 37.536 bytes (36,66 KB)");
+#ifdef __cplusplus
+#define OCR_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define OCR_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+
+OCR_STATIC_ASSERT(OCR_MINI_DIFF_BYTES    == 2769U,  "Mini-Diffusion deve ter exatamente 2.769 bytes int8");
+OCR_STATIC_ASSERT(OCR_CLIFFORD_BLK_BYTES == 9984U,  "Bloco CliffordNet deve ter exatamente 9.984 bytes int8");
+OCR_STATIC_ASSERT(OCR_CLIFFORD_OCR_BYTES == 34767U, "Clifford-OCR deve ter exatamente 34.767 bytes int8");
+OCR_STATIC_ASSERT(OCR_TOTAL_WEIGHT_BYTES == 37536U, "Total de pesos deve ser 37.536 bytes (36,66 KB)");
 
 typedef struct {
     char     magic[4];
@@ -82,7 +88,7 @@ typedef struct {
     uint32_t reserved[8];
 } OcrModelHeader;
 
-_Static_assert(sizeof(OcrModelHeader) == 64U, "OcrModelHeader deve ter exatamente 64 bytes");
+OCR_STATIC_ASSERT(sizeof(OcrModelHeader) == 64U, "OcrModelHeader deve ter exatamente 64 bytes");
 
 typedef struct {
     int8_t w_det[OCR_BLK_WDET_N];
@@ -98,7 +104,7 @@ typedef struct {
     int8_t gamma[OCR_BLK_GAMMA_N];
 } OcrCliffordBlock;
 
-_Static_assert(sizeof(OcrCliffordBlock) == OCR_CLIFFORD_BLK_BYTES, "OcrCliffordBlock sem padding");
+OCR_STATIC_ASSERT(sizeof(OcrCliffordBlock) == OCR_CLIFFORD_BLK_BYTES, "OcrCliffordBlock sem padding");
 
 typedef struct {
     float            scales[OCR_N_TENSORS];
