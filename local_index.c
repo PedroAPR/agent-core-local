@@ -105,8 +105,50 @@ static void record_term_occurrence(LocalIndex *idx, uint32_t doc_idx,
     t->df++;
 }
 
-static int is_token_char(unsigned char c) {
-    return isalnum(c) || c == '_' || c >= 0x80U;
+static char fold_utf8_ptbr(unsigned char b1, unsigned char b2) {
+    if (b1 != 0xC3U) return '\0';
+    switch (b2) {
+        case 0x80U: case 0x81U: case 0x82U: case 0x83U: case 0x84U: case 0x85U:
+        case 0xA0U: case 0xA1U: case 0xA2U: case 0xA3U: case 0xA4U: case 0xA5U:
+            return 'a';
+        case 0x87U: case 0xA7U:
+            return 'c';
+        case 0x88U: case 0x89U: case 0x8AU: case 0x8BU:
+        case 0xA8U: case 0xA9U: case 0xAAU: case 0xABU:
+            return 'e';
+        case 0x8CU: case 0x8DU: case 0x8EU: case 0x8FU:
+        case 0xACU: case 0xADU: case 0xAEU: case 0xAFU:
+            return 'i';
+        case 0x91U: case 0xB1U:
+            return 'n';
+        case 0x92U: case 0x93U: case 0x94U: case 0x95U: case 0x96U:
+        case 0xB2U: case 0xB3U: case 0xB4U: case 0xB5U: case 0xB6U:
+            return 'o';
+        case 0x99U: case 0x9AU: case 0x9BU: case 0x9CU:
+        case 0xB9U: case 0xBAU: case 0xBBU: case 0xBCU:
+            return 'u';
+        default:
+            return '\0';
+    }
+}
+
+static size_t next_norm_char(const uint8_t *buf, size_t len, size_t *pos, char *out_ch) {
+    if (*pos >= len) return 0U;
+    unsigned char c = buf[*pos];
+    if (isalnum(c) || c == '_') {
+        *out_ch = (char)tolower(c);
+        (*pos)++;
+        return 1U;
+    }
+    if (c == 0xC3U && (*pos + 1U) < len) {
+        char f = fold_utf8_ptbr(c, buf[*pos + 1U]);
+        if (f != '\0') {
+            *out_ch = f;
+            *pos += 2U;
+            return 1U;
+        }
+    }
+    return 0U;
 }
 
 uint32_t local_index_ingest_file(LocalIndex *idx, const char *path, int *out_dedup) {
@@ -144,24 +186,23 @@ uint32_t local_index_ingest_file(LocalIndex *idx, const char *path, int *out_ded
     doc->token_count  = 0U;
     snprintf(doc->path, sizeof(doc->path), "%s", path);
 
-    /* Tokenizacao ASCII/UTF-8 simples em minusculas */
+    /* Tokenizacao ASCII + folding UTF-8 PT-BR em minusculas (zero malloc) */
     char tok[INDEX_TERM_MAX];
     size_t i = 0U;
     while (i < nread) {
-        while (i < nread && !is_token_char(buf[i])) {
-            ++i;
-        }
+        char ch = '\0';
         size_t tlen = 0U;
-        while (i < nread && is_token_char(buf[i])) {
-            unsigned char c = buf[i++];
+        while (i < nread && next_norm_char(buf, nread, &i, &ch)) {
             if (tlen < INDEX_TERM_MAX - 1U) {
-                tok[tlen++] = (char)(c < 0x80U ? tolower(c) : c);
+                tok[tlen++] = ch;
             }
         }
         if (tlen >= 2U) {
             tok[tlen] = '\0';
             doc->token_count++;
             record_term_occurrence(idx, doc_idx, tok, tlen);
+        } else if (tlen == 0U && i < nread) {
+            ++i;
         }
     }
 
@@ -190,18 +231,20 @@ int local_index_search_bm25(const LocalIndex *idx, const char *query,
     const double b  = 0.75;
 
     char tok[INDEX_TERM_MAX];
+    const uint8_t *qbuf = (const uint8_t *)query;
     size_t qlen = strlen(query);
     size_t i = 0U;
     while (i < qlen) {
-        while (i < qlen && !is_token_char((unsigned char)query[i])) {
-            ++i;
-        }
+        char ch = '\0';
         size_t tlen = 0U;
-        while (i < qlen && is_token_char((unsigned char)query[i])) {
-            unsigned char c = (unsigned char)query[i++];
+        while (i < qlen && next_norm_char(qbuf, qlen, &i, &ch)) {
             if (tlen < INDEX_TERM_MAX - 1U) {
-                tok[tlen++] = (char)(c < 0x80U ? tolower(c) : c);
+                tok[tlen++] = ch;
             }
+        }
+        if (tlen == 0U && i < qlen) {
+            ++i;
+            continue;
         }
         if (tlen < 2U) continue;
         tok[tlen] = '\0';

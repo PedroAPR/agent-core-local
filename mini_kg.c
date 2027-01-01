@@ -140,6 +140,9 @@ static int kg_is_stopword(const char *w) {
         "muita","todos","todas","tudo","cada","outro","outra","entre","sobre","apos","antes",
         "ainda","agora","entao","assim","pode","podem","foram","sendo","tendo","fazer","feito",
         "pagina","paginas","estado","total","dados","texto","arquivo","saida","teste",
+        /* Metadados do proprio Markdown OCR-MD */
+        "auditado","parcial","com_texto","sem_ocr","recuperado","conversao","figuras",
+        "audit_match","ocr_only","hibrido","native","cuda","bloco",
         NULL
     };
     for (size_t i = 0U; STOPWORDS[i] != NULL; ++i) {
