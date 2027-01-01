@@ -496,9 +496,12 @@ static uint32_t kg_find_node_ci(const MiniKg *kg, const char *query) {
     return sub_match;
 }
 
-static uint32_t kg_dijkstra_edge_cost(int16_t weight_q8) {
+static uint32_t kg_dijkstra_edge_cost(int16_t weight_q8, uint16_t dst_degree, uint8_t dst_kind) {
     if (weight_q8 <= 0) return 0U;
-    return (65536U / (uint32_t)weight_q8) + 1U;
+    uint32_t base = (65536U / (uint32_t)weight_q8) + 1U;
+    /* Penalidade IDF em entidades hub ultra-genericas (ex: 'pronunciamento' deg=287) */
+    uint32_t idf_mult = (dst_kind == KG_NODE_ENTITY) ? (1U + ((uint32_t)dst_degree / 16U)) : 1U;
+    return base * idf_mult;
 }
 
 int mini_kg_shortest_path(const MiniKg *kg, const char *src_q, const char *dst_q,
@@ -548,10 +551,11 @@ int mini_kg_shortest_path(const MiniKg *kg, const char *src_q, const char *dst_q
         for (uint32_t e = kg->nodes[u].first_edge;
              e != UINT32_MAX && e < kg->header.edge_count;
              e = kg->edges[e].next_edge) {
-            uint32_t c = kg_dijkstra_edge_cost(kg->edges[e].weight_q8);
-            if (c == 0U) continue; /* ignora arestas podadas (weight_q8 <= 0) */
             uint32_t v = kg->edges[e].dst;
             if (v >= n || vis[v]) continue;
+            uint32_t c = kg_dijkstra_edge_cost(kg->edges[e].weight_q8,
+                                               kg->nodes[v].degree, kg->nodes[v].kind);
+            if (c == 0U) continue; /* ignora arestas podadas (weight_q8 <= 0) */
             uint32_t nd = dist[u] + c;
             if (nd < dist[v]) {
                 dist[v] = nd;

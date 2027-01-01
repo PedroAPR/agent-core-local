@@ -108,18 +108,18 @@ theorem stepHop_hop_bounded (st : ReasonState) (cand m : Nat) (conv : Bool)
 def DIJKSTRA_STACK_BYTES : Nat :=
   KG_MAX_NODES * 4 + KG_MAX_NODES * 4 + KG_MAX_NODES * 1
 
-/-- Custo inteiro estritamente positivo de aresta ativa (`65536 / weight_q8 + 1`). -/
-def dijkstraEdgeCost (weightQ8 : Nat) : Nat :=
-  65536 / weightQ8 + 1
+/-- Custo inteiro estritamente positivo com penalidade IDF por grau do hub (`(65536 / w + 1) * (1 + deg / 16)`). -/
+def dijkstraEdgeCost (weightQ8 dstDeg : Nat) : Nat :=
+  (65536 / weightQ8 + 1) * (1 + dstDeg / 16)
 
 /-- Relaxamento determinístico de distância no Dijkstra. -/
 def dijkstraRelax (curDist candDist : Nat) : Nat :=
   min curDist candDist
 
-/-- Teorema 5 (Pré-condição de Otimalidade do Dijkstra): toda aresta ativa tem custo ≥ 1. -/
-theorem dijkstraEdgeCost_pos (w : Nat) : dijkstraEdgeCost w ≥ 1 := by
+/-- Teorema 5 (Pré-condição de Otimalidade do Dijkstra IDF): toda aresta ativa tem custo ≥ 1. -/
+theorem dijkstraEdgeCost_pos (w deg : Nat) : dijkstraEdgeCost w deg ≥ 1 := by
   unfold dijkstraEdgeCost
-  exact Nat.succ_le_succ (Nat.zero_le _)
+  exact Nat.mul_pos (Nat.succ_pos _) (Nat.add_pos_left Nat.zero_lt_one _)
 
 /-- Teorema 6 (Monotonicidade): o relaxamento nunca aumenta a distância conhecida de um nó. -/
 theorem dijkstraRelax_le (curDist candDist : Nat) :
