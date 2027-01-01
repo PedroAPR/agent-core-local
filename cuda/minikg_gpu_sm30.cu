@@ -107,7 +107,7 @@ __global__ void k_minikg_refine_edges_sm30(
     float bridge = sqrtf(fmaxf(pr_norm[src], 0.0f) * fmaxf(pr_norm[dst], 0.0f));
     float boost_q8 = 512.0f * bridge;
     float new_wf = 0.70f * (float)old_w + 0.30f * boost_q8;
-    int32_t new_wi = (int32_t)lrintf(new_wf);
+    int32_t new_wi = (int32_t)(new_wf + 0.5f);
     if (new_wi > 4096) new_wi = 4096;
 
     /* Poda arestas de coocorrência fracas/ruidosas; preserva arestas estruturais MENTIONS */

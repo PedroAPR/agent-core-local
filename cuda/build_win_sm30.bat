@@ -12,7 +12,7 @@ if errorlevel 1 exit /b 1
 echo [2/3] Compilando Bloco B: minikg_gtx760.exe (-arch=sm_30, PageRank 30 iter + Poda MoKGR GPU)...
 nvcc -arch=sm_30 -O3 --ptxas-options=-v -I.. ^
   -Xcompiler "/O2 /arch:AVX" ^
-  minikg_gpu_sm30.cu ..\mini_kg.c ..\local_index.c ..\checkpoint.c ^
+  minikg_gpu_sm30.cu ..\mini_kg.c ..\local_index.c ..\checkpoint.c ..\step.c ^
   -o minikg_gtx760.exe
 if errorlevel 1 exit /b 1
 
