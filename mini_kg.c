@@ -470,3 +470,119 @@ int mini_kg_load(MiniKg *kg, const char *path) {
     if (kg_compute_crc(kg) != kg->header.checksum) return -5;
     return 0;
 }
+
+static void kg_lower_copy(const char *src, char *dst, size_t cap) {
+    size_t i = 0U;
+    while (src[i] != '\0' && i + 1U < cap) {
+        dst[i] = (char)tolower((unsigned char)src[i]);
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static uint32_t kg_find_node_ci(const MiniKg *kg, const char *query) {
+    char ql[64], nl[KG_LABEL_MAX];
+    kg_lower_copy(query, ql, sizeof(ql));
+    if (ql[0] == '\0') return UINT32_MAX;
+
+    uint32_t sub_match = UINT32_MAX;
+    for (uint32_t u = 0U; u < kg->header.node_count; ++u) {
+        kg_lower_copy(kg->nodes[u].label, nl, sizeof(nl));
+        if (strcmp(nl, ql) == 0) return u;
+        if (sub_match == UINT32_MAX && strstr(nl, ql) != NULL) {
+            sub_match = u;
+        }
+    }
+    return sub_match;
+}
+
+static uint32_t kg_dijkstra_edge_cost(int16_t weight_q8) {
+    if (weight_q8 <= 0) return 0U;
+    return (65536U / (uint32_t)weight_q8) + 1U;
+}
+
+int mini_kg_shortest_path(const MiniKg *kg, const char *src_q, const char *dst_q,
+                          char *out_buf, size_t out_cap) {
+    if (!kg || !src_q || !dst_q || !out_buf || out_cap == 0U) return -1;
+    uint32_t n = kg->header.node_count;
+    if (n == 0U || n > KG_MAX_NODES) {
+        snprintf(out_buf, out_cap, "Mini-KG vazio.");
+        return -2;
+    }
+
+    uint32_t s = kg_find_node_ci(kg, src_q);
+    uint32_t t = kg_find_node_ci(kg, dst_q);
+    if (s == UINT32_MAX || t == UINT32_MAX) {
+        snprintf(out_buf, out_cap, "No nao encontrado no Mini-KG (%s / %s).",
+                 (s == UINT32_MAX) ? src_q : "OK", (t == UINT32_MAX) ? dst_q : "OK");
+        return -3;
+    }
+    if (s == t) {
+        snprintf(out_buf, out_cap, "Dijkstra [0 saltos, custo=0]: %s", kg->nodes[s].label);
+        return 0;
+    }
+
+    /* Zero malloc: 9.216 B fixos na stack (provado em AgentCore.MiniKg) */
+    uint32_t dist[KG_MAX_NODES];
+    uint32_t prev[KG_MAX_NODES];
+    uint8_t  vis[KG_MAX_NODES];
+    for (uint32_t i = 0U; i < n; ++i) {
+        dist[i] = UINT32_MAX;
+        prev[i] = UINT32_MAX;
+        vis[i]  = 0U;
+    }
+    dist[s] = 0U;
+
+    for (uint32_t iter = 0U; iter < n; ++iter) {
+        uint32_t u = UINT32_MAX;
+        uint32_t best_d = UINT32_MAX;
+        for (uint32_t i = 0U; i < n; ++i) {
+            if (!vis[i] && dist[i] < best_d) {
+                best_d = dist[i];
+                u = i;
+            }
+        }
+        if (u == UINT32_MAX || u == t) break;
+        vis[u] = 1U;
+
+        for (uint32_t e = kg->nodes[u].first_edge;
+             e != UINT32_MAX && e < kg->header.edge_count;
+             e = kg->edges[e].next_edge) {
+            uint32_t c = kg_dijkstra_edge_cost(kg->edges[e].weight_q8);
+            if (c == 0U) continue; /* ignora arestas podadas (weight_q8 <= 0) */
+            uint32_t v = kg->edges[e].dst;
+            if (v >= n || vis[v]) continue;
+            uint32_t nd = dist[u] + c;
+            if (nd < dist[v]) {
+                dist[v] = nd;
+                prev[v] = u;
+            }
+        }
+    }
+
+    if (dist[t] == UINT32_MAX) {
+        snprintf(out_buf, out_cap, "Sem caminho no Mini-KG entre '%s' e '%s'.",
+                 kg->nodes[s].label, kg->nodes[t].label);
+        return -4;
+    }
+
+    uint32_t path[KG_MAX_NODES];
+    uint32_t plen = 0U;
+    for (uint32_t cur = t; cur != UINT32_MAX && plen < KG_MAX_NODES; cur = prev[cur]) {
+        path[plen++] = cur;
+        if (cur == s) break;
+    }
+
+    size_t pos = 0U;
+    int w = snprintf(out_buf, out_cap, "Dijkstra [%u saltos, custo=%u]: ",
+                     (plen > 0U ? plen - 1U : 0U), dist[t]);
+    if (w > 0) pos = ((size_t)w < out_cap) ? (size_t)w : (out_cap - 1U);
+    for (uint32_t k = plen; k > 0U; --k) {
+        uint32_t u = path[k - 1U];
+        w = snprintf(out_buf + pos, out_cap - pos, "%s%s",
+                     kg->nodes[u].label, (k > 1U) ? " -> " : "");
+        if (w <= 0) break;
+        pos += ((size_t)w < (out_cap - pos)) ? (size_t)w : (out_cap - pos - 1U);
+    }
+    return (int)(plen > 0U ? plen - 1U : 0U);
+}
