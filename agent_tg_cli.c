@@ -61,10 +61,21 @@ int main(int argc, char **argv) {
     char summary[PAYLOAD_MAX_DATA + 1U];
 
     while (fgets(line, sizeof(line), stdin) != NULL) {
+        if (strncmp(line, "/path ", 6U) == 0) {
+            char src_q[64], dst_q[64];
+            if (sscanf(line + 6, "%63s %63s", src_q, dst_q) == 2) {
+                (void)mini_kg_shortest_path(kg, src_q, dst_q, reply, sizeof(reply));
+                printf("%s\n", reply);
+            } else {
+                printf("Uso: /path <origem> <destino>\n");
+            }
+            fflush(stdout);
+            continue;
+        }
         uint64_t ts = now_epoch_ms();
         EventMsg ev;
         if (tg_parse_command(arena, ts, line, &ev) != 0) {
-            printf("Comando desconhecido. Use: /status | /ingest <arquivo> | /search <consulta>\n");
+            printf("Comando desconhecido. Use: /status | /ingest <arquivo> | /search <consulta> | /path <origem> <destino>\n");
             fflush(stdout);
             continue;
         }

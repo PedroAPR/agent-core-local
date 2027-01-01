@@ -98,6 +98,10 @@ int      mini_kg_ingest_from_index(MiniKg *kg, const LocalIndex *idx,
 int      mini_kg_reason(const MiniKg *kg, const char *query,
                         KgReasonResult *res, char *out_buf, size_t out_cap);
 
+/* Caminho minimo exato via Dijkstra (zero malloc, custo = 65536/weight_q8 + 1 > 0) */
+int      mini_kg_shortest_path(const MiniKg *kg, const char *src_q, const char *dst_q,
+                               char *out_buf, size_t out_cap);
+
 int      mini_kg_save(MiniKg *kg, const char *path);
 int      mini_kg_load(MiniKg *kg, const char *path);
 
