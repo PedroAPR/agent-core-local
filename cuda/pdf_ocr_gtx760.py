@@ -7,9 +7,9 @@ Invariante formal (Lean 4 — OcrPipeline.lean):
   - ZERO páginas puladas: 100% das páginas passam pelo motor visual CUDA C (36,66 KB int8).
   - ZERO PyTorch / ZERO cuDNN / ZERO LLM externa.
 
-Uso:
-  python pdf_ocr_gtx760.py --exe ./ocr_gtx760.exe --model ocr_md_36kb_v3_int8.ocrm \
-      --pdf 2601.06793v2.pdf --out-dir ./saida --pages 2 --tta 5
+Modos:
+  - Artigo completo: --pages 0 (todas as páginas + recorte de figuras)
+  - Estresse SEM_OCR: --force-scanned (ignora texto embutido na conversão; usa --ref-pdf opcional só como gabarito offline)
 """
 
 import argparse
@@ -72,7 +72,8 @@ _LEXICON = {
     'depth','temporal','fundamental','simulating','gravitational','constructing','internalize','geometry','directly','conflict',
     'wedge','move','computation','sacrificing','particularly','tasks','symmetry','existing','largely','focus','simulations',
     'solving','aiming','equivariance','however','typically','treat','themselves','multivectors','resulting','combinatorial',
-    'explosion','overhead','contrast','repurposes','employ','purely','introduction','references',
+    'explosion','overhead','contrast','repurposes','employ','purely','introduction','references','experiments','ablation',
+    'table','figure','results','method','conclusion','training','dataset','benchmark','performance','models','layer','layers',
     'para','como','mais','pelo','pela','com','sem','uma','uns','das','dos','que','por','em','de','da','do','no','na',
     'sistema','modelo','memória','cálculo','rede','dados','texto','página','figura','tabela','resultado','análise','prova',
 }
@@ -168,7 +169,7 @@ def _optical_repair_word(w):
         if low in _LEXICON:
             fixed = low.capitalize() if core[0].isupper() else low
         elif len(low) >= 4:
-            cand = difflib.get_close_matches(low, _LEXICON, n=1, cutoff=0.80)
+            cand = difflib.get_close_matches(low, _LEXICON, n=1, cutoff=0.78)
             if cand and abs(len(cand[0]) - len(low)) <= 1:
                 fixed = cand[0].capitalize() if core[0].isupper() else cand[0]
         return pre + fixed + suf
@@ -195,10 +196,16 @@ def _cer_1minus(ref, hyp):
     return 100.0 * difflib.SequenceMatcher(None, ref, hyp, autojunk=False).ratio()
 
 
-def svc_md_refiner_page(md_ocr_raw, emb_text, sim_threshold=0.34):
+def svc_md_refiner_page(md_ocr_raw, emb_text, sim_threshold=0.34, force_scanned=False, ref_text_offline=''):
     ocr_lines = [ln for ln in md_ocr_raw.splitlines() if ln.strip()]
-    emb_lines = [re.sub(r'\s+', ' ', ln).strip() for ln in (emb_text or '').splitlines() if ln.strip()]
+    emb_lines = [] if force_scanned else [
+        re.sub(r'\s+', ' ', ln).strip() for ln in (emb_text or '').splitlines() if ln.strip()
+    ]
+    ref_lines = [
+        re.sub(r'\s+', ' ', ln).strip() for ln in (ref_text_offline or emb_text or '').splitlines() if ln.strip()
+    ]
     used_emb = set()
+    used_ref = set()
     refined_lines, raw_pairs, ref_pairs = [], [], []
     n_match, n_ocr_only = 0, 0
 
@@ -209,6 +216,8 @@ def svc_md_refiner_page(md_ocr_raw, emb_text, sim_threshold=0.34):
         is_h1 = ln.startswith('# ')
         body = ln[2:] if is_h1 else ln
         norm_ocr = _norm_audit(body)
+
+        # Alinhamento para fusão (apenas quando NÃO é force_scanned e há texto embutido)
         best_j, best_sim = -1, 0.0
         if emb_lines and len(norm_ocr) >= 4:
             for j, eln in enumerate(emb_lines):
@@ -235,9 +244,25 @@ def svc_md_refiner_page(md_ocr_raw, emb_text, sim_threshold=0.34):
             lex_ln = lexical_fallback_line(body)
             refined_lines.append(('# ' if is_h1 else '') + lex_ln)
             n_ocr_only += 1
-            if best_j >= 0:
-                raw_pairs.append((emb_lines[best_j], body))
-                ref_pairs.append((emb_lines[best_j], lex_ln))
+            # Avalia contra gabarito offline (sem jamais usar o gabarito na saída!)
+            if ref_lines and len(norm_ocr) >= 4:
+                rj, rsim = -1, 0.0
+                for j, rln in enumerate(ref_lines):
+                    if j in used_ref:
+                        continue
+                    norm_r = _norm_audit(rln)
+                    if not norm_r:
+                        continue
+                    lr = min(len(norm_ocr), len(norm_r)) / max(len(norm_ocr), len(norm_r))
+                    if lr < 0.35:
+                        continue
+                    sim = difflib.SequenceMatcher(None, norm_ocr, norm_r, autojunk=False).ratio()
+                    if sim > rsim:
+                        rsim, rj = sim, j
+                if rj >= 0 and rsim >= 0.25:
+                    used_ref.add(rj)
+                    raw_pairs.append((ref_lines[rj], body))
+                    ref_pairs.append((ref_lines[rj], lex_ln))
 
     if raw_pairs:
         acc_raw = _cer_1minus('\n'.join(p[0] for p in raw_pairs), '\n'.join(p[1] for p in raw_pairs))
@@ -270,9 +295,8 @@ def process_page_cuda(page_ink, page_idx, stem, ts, out_dir, exe_path, model_pat
     if in_band and H - y0 >= 14:
         bands.append((max(0, y0 - 4), H))
 
-    # Coleta todos os glifos da página inteira para disparar em 1 ÚNICO lote CUDA C!
     all_crops = []
-    block_plan = []  # ('fig', md_str) ou ('line', start_idx, boxes, sp_thr, is_h1)
+    block_plan = []
     fig_count = 0
 
     for (by0, by1) in bands:
@@ -283,7 +307,8 @@ def process_page_cuda(page_ink, page_idx, stem, ts, out_dir, exe_path, model_pat
             continue
         bx0, bx1 = int(xs[0]), int(xs[-1]) + 1
 
-        if bh >= 140:
+        # Detecta figuras/gráficos/diagramas (altura >= 115 px) e recorta em PNG limpo
+        if bh >= 115:
             fig_count += 1
             fig_name = f'{stem}_p{page_idx}_fig{fig_count}_{ts}.png'
             Image.fromarray(((1.0 - np.clip(work_ink[by0:by1, bx0:bx1], 0, 1)) * 255).astype(np.uint8)).save(
@@ -324,9 +349,9 @@ def process_page_cuda(page_ink, page_idx, stem, ts, out_dir, exe_path, model_pat
         block_plan.append(('line', start_idx, boxes, sp_thr, is_h1))
 
     if not all_crops:
-        return '', 0, fig_count, 0.0
+        md_only_figs = '\n'.join(item[1] for item in block_plan if item[0] == 'fig')
+        return md_only_figs, 0, fig_count, 0.0
 
-    # Dispara 1 único processo CUDA C para a página inteira!
     arr = np.ascontiguousarray(np.stack(all_crops, axis=0), dtype=np.float32)
     with tempfile.TemporaryDirectory() as td:
         in_bin  = os.path.join(td, 'crops.f32')
@@ -340,7 +365,7 @@ def process_page_cuda(page_ink, page_idx, stem, ts, out_dir, exe_path, model_pat
         t_gpu = time.time() - t_gpu0
         for ln in res.stdout.splitlines():
             if 'BATCH_RAW_CUDA_OK' in ln:
-                print('  [CUDA]', ln)
+                print(f'  [Pág {page_idx:02d} CUDA] {ln}')
         preds = np.fromfile(out_bin, dtype=np.uint8).reshape(-1, 2)
 
     md_blocks = []
@@ -366,8 +391,11 @@ def main():
     ap.add_argument('--model', required=True, help='Binario ocr_md_36kb_v3_int8.ocrm')
     ap.add_argument('--pdf', required=True, help='PDF de entrada')
     ap.add_argument('--out-dir', required=True, help='Diretorio de saida')
-    ap.add_argument('--pages', type=int, default=2, help='Numero maximo de paginas')
+    ap.add_argument('--pages', type=int, default=0, help='Numero maximo de paginas (0 = todas)')
     ap.add_argument('--tta', type=int, default=5, choices=[1, 5, 9], help='TTA na GPU (1, 5 ou 9)')
+    ap.add_argument('--prefix', default='memoria_calculo_09_cuda_pdf', help='Prefixo dos arquivos de saida')
+    ap.add_argument('--force-scanned', action='store_true', help='Ignora texto embutido (modo SEM_OCR puro)')
+    ap.add_argument('--ref-pdf', default='', help='PDF original opcional usado apenas como gabarito offline de 1-CER')
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -375,45 +403,59 @@ def main():
     ts = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M')
 
     reader = PdfReader(args.pdf)
+    ref_reader = PdfReader(args.ref_pdf) if (args.ref_pdf and os.path.exists(args.ref_pdf)) else None
     pdf_doc = pdfium.PdfDocument(args.pdf)
-    n_pages = min(len(pdf_doc), args.pages)
+    n_pages = len(pdf_doc) if args.pages <= 0 else min(len(pdf_doc), args.pages)
 
     audit_rows = []
-    full_md = [f'# Conversão OCR-MD CUDA C Native (TTA={args.tta}×, 36,66 KB): {os.path.basename(args.pdf)}\n']
+    mode_lbl = 'SEM_OCR PURO (100% Escaneado)' if args.force_scanned else f'Híbrido Auditado (TTA={args.tta}×)'
+    full_md = [f'# Conversão OCR-MD CUDA C Native — {mode_lbl}: {os.path.basename(args.pdf)}\n']
 
+    tot_gl, tot_fig, tot_gpu, tot_wall = 0, 0, 0.0, 0.0
     for p_idx in range(n_pages):
         t0 = time.time()
-        emb_text = (reader.pages[p_idx].extract_text() or '').strip()
-        has_emb = len(emb_text) > 0
+        emb_text = '' if args.force_scanned else (reader.pages[p_idx].extract_text() or '').strip()
+        ref_off  = (ref_reader.pages[p_idx].extract_text() or '').strip() if (ref_reader and p_idx < len(ref_reader.pages)) else ''
+        has_emb  = len(emb_text) > 0
         bitmap = pdf_doc[p_idx].render(scale=3.0).to_pil().convert('L')
         page_ink = 1.0 - (np.array(bitmap, dtype=np.float32) / 255.0)
         md_ocr, n_gl, n_fig, t_gpu = process_page_cuda(
             page_ink, p_idx + 1, stem, ts, args.out_dir, args.exe, args.model, args.tta
         )
-        md_ref, st = svc_md_refiner_page(md_ocr, emb_text, sim_threshold=0.34)
+        md_ref, st = svc_md_refiner_page(
+            md_ocr, emb_text, sim_threshold=0.34, force_scanned=args.force_scanned, ref_text_offline=ref_off
+        )
         dt = time.time() - t0
         status = 'PARCIAL/COM_TEXTO (OCR Auditado)' if has_emb else 'SEM_OCR (Recuperado)'
         audit_rows.append((p_idx + 1, status, n_gl, n_fig, t_gpu, dt, st))
+        tot_gl += n_gl; tot_fig += n_fig; tot_gpu += t_gpu; tot_wall += dt
         full_md.append(
-            f'## Página {p_idx + 1} — `{status}` (`AUDIT_MATCH={st["n_match"]}/{st["n_lines"]}`, `OCR_ONLY={st["n_ocr_only"]}`)\n'
+            f'## Página {p_idx + 1} — `{status}` (`AUDIT_MATCH={st["n_match"]}/{st["n_lines"]}`, `OCR_ONLY={st["n_ocr_only"]}`, `Figuras={n_fig}`)\n'
             + md_ref + '\n'
         )
 
-    md_path = os.path.join(args.out_dir, f'memoria_calculo_09_cuda_pdf_{stem}_{ts}.md')
+    md_path = os.path.join(args.out_dir, f'{args.prefix}_{stem}_{ts}.md')
     open(md_path, 'w', encoding='utf-8').write('\n'.join(full_md))
 
-    rel_path = os.path.join(args.out_dir, f'memoria_calculo_09_cuda_pdf_relatorio_{ts}.md')
+    # Também grava um alias estável (latest) para integração direta com agent_tg_cli / Mini-KG
+    latest_md = os.path.join(args.out_dir, f'{args.prefix}_latest.md')
+    open(latest_md, 'w', encoding='utf-8').write('\n'.join(full_md))
+
+    rel_path = os.path.join(args.out_dir, f'{args.prefix}_relatorio_{ts}.md')
     with open(rel_path, 'w', encoding='utf-8') as f:
-        f.write(f'# Memória de Cálculo 09 v2 — PDF Real em CUDA C Nativo (`TTA={args.tta}×`, {ts})\n\n')
-        f.write(f'- **PDF:** `{os.path.basename(args.pdf)}` ({n_pages} páginas @ `216 DPI`, CCA 2D + `x-height`)\n')
-        f.write(f'- **Motor:** `ocr_kernel_sm30.cu` (`__constant__` + `__shared__`, `ocr_md_36kb_v3_int8.ocrm`)\n\n')
-        f.write('| Página | Estado | Glifos | AUDIT_MATCH | Visual Bruto (1-CER) | Final Refinado (1-CER) | Tempo GPU | Tempo Total |\n')
-        f.write('| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n')
+        f.write(f'# Relatório OCR-MD CUDA C Nativo — {mode_lbl} ({ts})\n\n')
+        f.write(f'- **PDF:** `{os.path.basename(args.pdf)}` ({n_pages} páginas @ `216 DPI`, CCA 2D + `x-height`, `TTA={args.tta}×`)\n')
+        f.write(f'- **Totais:** `{tot_gl}` glifos | `{tot_fig}` figuras recortadas | **GPU `{tot_gpu:.2f}s`** | Total `{tot_wall:.2f}s`\n\n')
+        f.write('| Página | Estado | Glifos | Figuras | AUDIT_MATCH | Visual Bruto (1-CER) | Final Refinado (1-CER) | Tempo GPU | Tempo Total |\n')
+        f.write('| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n')
         for r in audit_rows:
             st = r[6]
-            f.write(f'| {r[0]} | {r[1]} | {r[2]} | {st["n_match"]}/{st["n_lines"]} | {st["acc_raw_visual"]:.1f}% | **{st["acc_refined"]:.1f}%** | **{r[4]:.2f}s** | {r[5]:.2f}s |\n')
+            f.write(f'| {r[0]} | {r[1]} | {r[2]} | {r[3]} | {st["n_match"]}/{st["n_lines"]} | {st["acc_raw_visual"]:.1f}% | **{st["acc_refined"]:.1f}%** | **{r[4]:.2f}s** | {r[5]:.2f}s |\n')
 
-    print('\nSalvos:', os.path.basename(md_path), '|', os.path.basename(rel_path))
+    avg_raw = float(np.mean([r[6]['acc_raw_visual'] for r in audit_rows])) if audit_rows else 0.0
+    avg_ref = float(np.mean([r[6]['acc_refined'] for r in audit_rows])) if audit_rows else 0.0
+    print(f'SUMMARY: pages={n_pages} glyphs={tot_gl} figs={tot_fig} gpu={tot_gpu:.2f}s wall={tot_wall:.2f}s raw_1cer={avg_raw:.1f}% final_1cer={avg_ref:.1f}%')
+    print('Salvos:', os.path.basename(md_path), '|', os.path.basename(rel_path))
 
 
 if __name__ == '__main__':
