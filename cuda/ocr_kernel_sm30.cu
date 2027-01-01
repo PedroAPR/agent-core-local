@@ -1,15 +1,15 @@
 /*
- * ocr_kernel_sm30.cu — Motor Nativo OCR-MD Híbrido 36,66 KB em CUDA C para GTX 760 (Kepler sm_30)
+ * ocr_kernel_sm30.cu — Motor Nativo OCR-MD Híbrido 36,66 KB v3 em CUDA C para GTX 760 (Kepler sm_30)
  *
- * Alvo: NVIDIA GeForce GTX 760 (GK104, sm_30, 6 SMs, 1.152 cores, 48 KB Shared/SM, 64 KB Constant, 2 GB VRAM)
- * Toolkit: CUDA 10.2 (Windows MSVC x64) ou CUDA 12+ (Colab T4/L4) — ZERO cuDNN, ZERO PyTorch, ZERO intrínsecos sm_35+.
- *
- * Otimizações Kepler sm_30 (v2):
- *   1. __constant__ OcrModel c_model (~37,7 KB <= 64 KB): broadcast em 1 ciclo para todos os threads do warp!
- *   2. __shared__ ping-pong para Mini-Diffusion 15p (s_u0[576] + s_u[576] + s_inp[1152] = 9 KB/bloco):
- *      zero leituras repetidas de u0/u_cur na VRAM durante as 15 passadas, mantendo alta ocupação (5 blocos/SM no sm_30).
- *   3. Chunking automático (CHUNK_MAX = 512 -> ~86 MB VRAM) para caber folgado nos 2 GB da GTX 760 no Windows.
- *   4. Modo produção: --batch-raw <in_crops.f32> <out_u8.bin> [tta=1|5|9] com saída de logits e média TTA na GPU.
+ * Bloco A (Estágios 2 + 3 100% na GPU, 0 intrínsecos sm_35+):
+ *   1. __constant__ OcrModel c_model (37.680 B) + __constant__ int8_t c_bigram[74*74] (5.476 B)
+ *      -> Total Constant Memory = 43.156 B (42,14 KB <= 64 KB da GTX 760 Kepler sm_30!).
+ *   2. __shared__ ping-pong para Mini-Diffusion (9 KB/bloco -> 5 blocos/SM na sm_30).
+ *   3. Adaptive Test-Time Compute (--adaptive):
+ *      - Passada 1 (15p x 1x): early-exit nos glifos confiantes (margin >= 2.2).
+ *      - Passada 2 (45p x 9x TTA shift+escala): estresse computacional focado nos glifos incertos!
+ *   4. Decodificação Viterbi em CUDA C (k_viterbi_lines_sm30):
+ *      - 1 bloco CUDA = 1 linha de texto; DP sobre os Top-4 logits + c_bigram em constant memory.
  */
 
 #include <cuda_runtime.h>
@@ -23,7 +23,11 @@ extern "C" {
 #include "ocr_engine.h"
 }
 
-OCR_STATIC_ASSERT(sizeof(OcrModel) <= 65536U, "OcrModel deve caber nos 64 KB de __constant__ do sm_30");
+#define BIGRAM_DIM 74U  /* 0..72 = BASE_CHARS, 73 = BOS / SPACE */
+#define BOS_ID     73U
+
+OCR_STATIC_ASSERT(sizeof(OcrModel) + BIGRAM_DIM * BIGRAM_DIM <= 65536U,
+                  "OcrModel + c_bigram devem caber nos 64 KB de __constant__ do sm_30");
 
 #define CUDA_CHECK(call) do {                                                \
     cudaError_t err__ = (call);                                              \
@@ -34,14 +38,13 @@ OCR_STATIC_ASSERT(sizeof(OcrModel) <= 65536U, "OcrModel deve caber nos 64 KB de 
     }                                                                        \
 } while (0)
 
-/* Pesos 36,66 KB (37.536 B int8 + 144 B scales) inteiros na Constant Memory de 64 KB da GTX 760! */
 __constant__ OcrModel c_model;
+__constant__ int8_t   c_bigram[BIGRAM_DIM * BIGRAM_DIM];
 
 __device__ __forceinline__ float d_leaky_relu_s3(float x) {
     return fmaxf(x, 0.125f * x);
 }
 
-/* Convolução 3x3 SAME em layout NHWC (1 thread por pixel de saída y*W+x) */
 __device__ void d_conv3x3_same_i8(
     const float *in, int H, int W, int cin,
     const int8_t *w_i8, float sw,
@@ -74,7 +77,6 @@ __device__ void d_conv3x3_same_i8(
     __syncthreads();
 }
 
-/* Depthwise 3x3 SAME (W_dw shape [3, 3, 1, C]) */
 __device__ void d_dwconv3x3_same_i8(
     const float *in, int H, int W, int C,
     const int8_t *w_i8, float sw,
@@ -120,7 +122,6 @@ __device__ void d_maxpool2x2(const float *in, int H, int W, int C, float *out) {
     __syncthreads();
 }
 
-/* Bloco CliffordNet-Micro No-FFN em 6x6x32 (Inner + Wedge fundidos em registradores!) */
 __device__ void d_clifford_block(
     const OcrCliffordBlock *blk,
     const float *sc,
@@ -203,27 +204,19 @@ __device__ void d_clifford_block(
     __syncthreads();
 }
 
-/*
- * Kernel Batch E2E v2 (sm_30 Kepler-optimized):
- *   - 1 bloco CUDA (256 threads) = 1 glifo 24x24
- *   - Pesos em __constant__ c_model (36,66 KB <= 64 KB)
- *   - Ping-pong do Mini-Diffusion 15p em __shared__ (9 KB/bloco)
- *   - Escreve argmax (out_base, out_diac) e opcionalmente logits completos para TTA na GPU
- */
 __global__ void k_ocr_hybrid_batch_sm30(
-    const float  * __restrict__ batch_raw,    /* [N_glyphs, 24*24] */
-    OcrWorkspace * __restrict__ workspaces,   /* [N_glyphs] */
-    uint8_t      * __restrict__ out_base,     /* [N_glyphs] */
-    uint8_t      * __restrict__ out_diac,     /* [N_glyphs] */
-    float        * __restrict__ out_logits_b, /* opcional [N_glyphs, OCR_N_BASE] ou NULL */
-    float        * __restrict__ out_logits_d, /* opcional [N_glyphs, OCR_N_DIAC] ou NULL */
+    const float  * __restrict__ batch_raw,
+    OcrWorkspace * __restrict__ workspaces,
+    uint8_t      * __restrict__ out_base,
+    uint8_t      * __restrict__ out_diac,
+    float        * __restrict__ out_logits_b,
+    float        * __restrict__ out_logits_d,
     uint32_t                    n_steps)
 {
     int gid = blockIdx.x;
     const float *u0_raw = batch_raw + (size_t)gid * (24U * 24U);
     OcrWorkspace *ws = &workspaces[gid];
 
-    /* 9 KB Shared Memory por bloco: elimina leituras repetidas de u0/u/inp na VRAM nas 15 passadas */
     __shared__ float s_u0[24 * 24];
     __shared__ float s_u[24 * 24];
     __shared__ float s_inp[24 * 24 * 2];
@@ -235,7 +228,6 @@ __global__ void k_ocr_hybrid_batch_sm30(
     }
     __syncthreads();
 
-    /* 1. Mini-Diffusion (15 passadas) */
     for (uint32_t st = 0; st < n_steps; ++st) {
         for (int i = threadIdx.x; i < 24 * 24; i += blockDim.x) {
             s_inp[2 * i]     = s_u[i];
@@ -252,17 +244,14 @@ __global__ void k_ocr_hybrid_batch_sm30(
         __syncthreads();
     }
 
-    /* 2. Stem 24x24x1 -> 12x12x16 -> 6x6x32 (lê direto de s_u em shared memory!) */
     d_conv3x3_same_i8(s_u,         24, 24, 1,  c_model.stem_w1, c_model.scales[6], c_model.stem_b1, c_model.scales[7], 16, ws->stem_c1, 1);
     d_maxpool2x2(ws->stem_c1, 24, 24, 16, ws->stem_p1);
     d_conv3x3_same_i8(ws->stem_p1, 12, 12, 16, c_model.stem_w2, c_model.scales[8], c_model.stem_b2, c_model.scales[9], 32, ws->stem_c2, 1);
     d_maxpool2x2(ws->stem_c2, 12, 12, 32, ws->h_cur);
 
-    /* 3. 2 Blocos CliffordNet-Micro No-FFN */
     d_clifford_block(&c_model.blk1, &c_model.scales[10], ws->h_cur, ws->h_ln, ws->z_det, ws->dw_tmp, ws->z_ctx);
     d_clifford_block(&c_model.blk2, &c_model.scales[21], ws->h_cur, ws->h_ln, ws->z_det, ws->dw_tmp, ws->z_ctx);
 
-    /* 4. Pooling espacial + Cabeças Lineares (thread 0) */
     if (threadIdx.x == 0) {
         const int D = 32;
         int regs[4][4] = { {0,3,0,3}, {0,3,3,6}, {3,6,0,3}, {3,6,3,6} };
@@ -311,23 +300,164 @@ __global__ void k_ocr_hybrid_batch_sm30(
     }
 }
 
-/* Gera deslocamento (dx, dy) em glifo 24x24 (borda zero) para TTA 5x / 9x */
-static void shift_glyph_24(const float *src, float *dst, int dx, int dy) {
-    memset(dst, 0, 24U * 24U * sizeof(float));
-    for (int y = 0; y < 24; ++y) {
-        int sy = y - dy;
-        if (sy < 0 || sy >= 24) continue;
-        for (int x = 0; x < 24; ++x) {
-            int sx = x - dx;
-            if (sx < 0 || sx >= 24) continue;
-            dst[y * 24 + x] = src[sy * 24 + sx];
+/*
+ * Estágio 3 na GPU — Kernel Viterbi Top-4 em paralelo por segmento/palavra!
+ * Cada thread (1 thread = 1 palavra contígua de até 64 caracteres) resolve a DP exata
+ * usando os Top-4 logits da GPU + tabela c_bigram[74*74] em __constant__ memory.
+ */
+__global__ void k_viterbi_words_sm30(
+    const uint32_t * __restrict__ word_starts, /* [N_words] */
+    const uint32_t * __restrict__ word_lens,   /* [N_words] */
+    uint32_t                      n_words,
+    const uint8_t  * __restrict__ top4_id,     /* [N_glyphs * 4] */
+    const float    * __restrict__ top4_val,    /* [N_glyphs * 4] */
+    uint8_t        * __restrict__ out_base,    /* [N_glyphs] */
+    float                         lambda_bi)
+{
+    uint32_t wid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (wid >= n_words) return;
+
+    uint32_t start = word_starts[wid];
+    uint32_t len   = word_lens[wid];
+    if (len == 0) return;
+    if (len > 64U) len = 64U;
+
+    float dp_prev[4], dp_cur[4];
+    uint8_t backptr[64][4];
+
+    for (int k = 0; k < 4; ++k) {
+        uint8_t cid = top4_id[start * 4U + k];
+        float bi = (float)c_bigram[BOS_ID * BIGRAM_DIM + cid] * (1.0f / 16.0f);
+        dp_prev[k] = top4_val[start * 4U + k] + lambda_bi * bi;
+        backptr[0][k] = 0;
+    }
+
+    for (uint32_t t = 1; t < len; ++t) {
+        uint32_t g = start + t;
+        for (int k = 0; k < 4; ++k) {
+            uint8_t cid = top4_id[g * 4U + k];
+            float emit  = top4_val[g * 4U + k];
+            float best_s = -1e30f;
+            uint8_t best_p = 0;
+            for (int p = 0; p < 4; ++p) {
+                uint8_t pid = top4_id[(g - 1U) * 4U + p];
+                float trans = (float)c_bigram[(uint32_t)pid * BIGRAM_DIM + cid] * (1.0f / 16.0f);
+                float sc = dp_prev[p] + emit + lambda_bi * trans;
+                if (sc > best_s) { best_s = sc; best_p = (uint8_t)p; }
+            }
+            dp_cur[k] = best_s;
+            backptr[t][k] = best_p;
+        }
+        for (int k = 0; k < 4; ++k) dp_prev[k] = dp_cur[k];
+    }
+
+    /* Backtrack do melhor caminho */
+    int best_k = 0;
+    float best_end = dp_prev[0];
+    for (int k = 1; k < 4; ++k) {
+        if (dp_prev[k] > best_end) { best_end = dp_prev[k]; best_k = k; }
+    }
+    int cur_k = best_k;
+    for (int t = (int)len - 1; t >= 0; --t) {
+        uint32_t g = start + (uint32_t)t;
+        out_base[g] = top4_id[g * 4U + cur_k];
+        cur_k = (int)backptr[t][cur_k];
+    }
+}
+
+/* Inicializa tabela de bigramas EN + PT-BR (74x74 int8 em Q4, 5.476 B -> __constant__) */
+static int char_to_base_id(char c) {
+    static const char *ALPHA = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.,;:!?-%()/";
+    const char *p = strchr(ALPHA, c);
+    return p ? (int)(p - ALPHA) : -1;
+}
+
+static void init_bigram_table(int8_t tbl[BIGRAM_DIM * BIGRAM_DIM]) {
+    memset(tbl, 0, BIGRAM_DIM * BIGRAM_DIM);
+
+    /* Regras estruturais fortes (matam confusões 0<->o, I<->l, t)<->o dentro de palavras) */
+    for (int a = 0; a < (int)OCR_N_BASE; ++a) {
+        int a_dig = (a >= 0  && a <= 9);
+        int a_low = (a >= 10 && a <= 35);
+        int a_upp = (a >= 36 && a <= 61);
+        int a_pun = (a >= 62);
+        for (int b = 0; b < (int)OCR_N_BASE; ++b) {
+            int b_dig = (b >= 0  && b <= 9);
+            int b_low = (b >= 10 && b <= 35);
+            int b_upp = (b >= 36 && b <= 61);
+            int b_pun = (b >= 62);
+            int score = 0;
+            if (a_low && b_low) score = +12;      /* minúscula -> minúscula: natural */
+            else if (a_upp && b_low) score = +10; /* Início capitalizado: natural */
+            else if (a_dig && b_dig) score = +12; /* número -> número: natural */
+            else if (a_low && b_dig) score = -48; /* minúscula -> dígito (ex: m0del): penalidade forte! */
+            else if (a_dig && b_low) score = -32; /* dígito -> minúscula (ex: 0f): penalidade! */
+            else if (a_low && b_upp) score = -40; /* minúscula -> MAIÚSCULA (ex: IearnIng, gIobaI): penalidade! */
+            else if (a_upp && b_upp) score = -8;  /* siglas existem, mas mais raras que TitleCase */
+            else if (a_low && b_pun) score = -14; /* pontuação no meio de palavra (ex: t) -> o) */
+            else if (a_pun && b_low) score = -22;
+            tbl[a * BIGRAM_DIM + b] = (int8_t)score;
+        }
+    }
+    /* Início de palavra (BOS): letras e dígitos permitidos; fecha-parêntese/pontuação penalizados */
+    for (int b = 0; b < (int)OCR_N_BASE; ++b) {
+        int b_low = (b >= 10 && b <= 35);
+        int b_upp = (b >= 36 && b <= 61);
+        int b_dig = (b >= 0  && b <= 9);
+        tbl[BOS_ID * BIGRAM_DIM + b] = (b_low || b_upp) ? +8 : (b_dig ? +4 : -18);
+    }
+
+    /* Bônus para bigramas de altíssima frequência em EN + PT-BR + vocabulário científico */
+    static const char *TOP_BI[] = {
+        "th","he","in","er","an","re","on","at","en","nd","ti","es","or","te","of","ed",
+        "is","it","al","ar","st","to","nt","ng","se","ha","as","ou","io","le","ve","co",
+        "me","de","hi","ri","ro","ic","ne","ea","ra","ce","li","ch","ll","be","ma","si",
+        "om","ur","ca","el","ta","la","ns","di","fo","ho","pe","ec","pr","no","ct","us",
+        "ac","ot","il","tr","ly","nc","et","ut","ss","so","rs","un","lo","wa","ge","ie",
+        "wh","ee","wi","em","ad","ol","rt","po","we","na","ul","ni","ts","mo","ow","pa",
+        "im","mi","ai","sh","ir","su","id","os","iv","ia","am","fi","ci","vi","pl","ig",
+        "tu","ev","ld","ry","mp","fe","bl","ab","gh","ty","op","wo","sa","ay","ex","ke",
+        "fr","oo","av","ag","if","ap","gr","qu","ue","ao","da","do","nh","lh","rr",NULL
+    };
+    for (int i = 0; TOP_BI[i]; ++i) {
+        int a = char_to_base_id(TOP_BI[i][0]);
+        int b = char_to_base_id(TOP_BI[i][1]);
+        if (a >= 0 && b >= 0) {
+            int v = (int)tbl[a * BIGRAM_DIM + b] + 22;
+            if (v > 64) v = 64;
+            tbl[a * BIGRAM_DIM + b] = (int8_t)v;
         }
     }
 }
 
-/* Modo --batch-raw: lê N glifos float32 (N*576) de in_path, executa na GPU com chunking + TTA e grava N*2 uint8 */
-static int run_batch_raw_mode(const char *in_path, const char *out_path, int tta_n) {
-    if (tta_n != 1 && tta_n != 5 && tta_n != 9) tta_n = 1;
+/* Transformação afim leve (shift + escala bilinear) em glifo 24x24 com borda zero */
+static void transform_glyph_24(const float *src, float *dst, float dx, float dy, float scale) {
+    float inv_s = 1.0f / scale;
+    for (int y = 0; y < 24; ++y) {
+        float sy = ((float)y - 11.5f) * inv_s + 11.5f - dy;
+        int y0 = (int)floorf(sy);
+        float fy = sy - (float)y0;
+        for (int x = 0; x < 24; ++x) {
+            float sx = ((float)x - 11.5f) * inv_s + 11.5f - dx;
+            int x0 = (int)floorf(sx);
+            float fx = sx - (float)x0;
+            float v = 0.0f;
+            if (y0 >= 0 && y0 < 24) {
+                if (x0 >= 0 && x0 < 24)     v += (1.0f - fy) * (1.0f - fx) * src[y0 * 24 + x0];
+                if (x0 + 1 >= 0 && x0 + 1 < 24) v += (1.0f - fy) * fx * src[y0 * 24 + (x0 + 1)];
+            }
+            if (y0 + 1 >= 0 && y0 + 1 < 24) {
+                if (x0 >= 0 && x0 < 24)     v += fy * (1.0f - fx) * src[(y0 + 1) * 24 + x0];
+                if (x0 + 1 >= 0 && x0 + 1 < 24) v += fy * fx * src[(y0 + 1) * 24 + (x0 + 1)];
+            }
+            dst[y * 24 + x] = v;
+        }
+    }
+}
+
+static int run_batch_raw_mode(const char *in_path, const char *out_path, int tta_n,
+                              int adaptive_mode, const char *spaces_path) {
+    if (tta_n != 1 && tta_n != 5 && tta_n != 9) tta_n = 5;
     FILE *fi = fopen(in_path, "rb");
     if (!fi) { fprintf(stderr, "Erro ao abrir %s\n", in_path); return 4; }
     fseek(fi, 0, SEEK_END);
@@ -335,24 +465,42 @@ static int run_batch_raw_mode(const char *in_path, const char *out_path, int tta
     fseek(fi, 0, SEEK_SET);
     size_t glyph_bytes = 24U * 24U * sizeof(float);
     if (fsz <= 0 || ((size_t)fsz % glyph_bytes) != 0) {
-        fprintf(stderr, "Arquivo %s invalido (%ld B, esperado multiplo de %zu B)\n", in_path, fsz, glyph_bytes);
-        fclose(fi);
-        return 5;
+        fprintf(stderr, "Arquivo %s invalido (%ld B)\n", in_path, fsz);
+        fclose(fi); return 5;
     }
     size_t n_total = (size_t)fsz / glyph_bytes;
     float *h_all = (float *)malloc((size_t)fsz);
     if (!h_all || fread(h_all, 1, (size_t)fsz, fi) != (size_t)fsz) {
-        fprintf(stderr, "Erro lendo %s\n", in_path);
         free(h_all); fclose(fi); return 6;
     }
     fclose(fi);
 
-    static const int shifts_9[9][2] = {
-        {0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1},
-        {-1, -1}, {-1, 1}, {1, -1}, {1, 1}
+    /* Máscara opcional de início de palavra (1 = espaço/nova linha antes do glifo i) */
+    uint8_t *h_spaces = (uint8_t *)calloc(n_total, 1);
+    if (spaces_path && spaces_path[0]) {
+        FILE *fs = fopen(spaces_path, "rb");
+        if (fs) {
+            size_t nr = fread(h_spaces, 1, n_total, fs);
+            (void)nr;
+            fclose(fs);
+        }
+    } else {
+        h_spaces[0] = 1;
+    }
+
+    /* 9 transformações ricas (5 shifts + 2 escalas + 2 diagonais) */
+    static const float tta_cfg[9][3] = {
+        { 0.0f,  0.0f, 1.00f},
+        {-1.0f,  0.0f, 1.00f},
+        { 1.0f,  0.0f, 1.00f},
+        { 0.0f, -1.0f, 1.00f},
+        { 0.0f,  1.0f, 1.00f},
+        { 0.0f,  0.0f, 0.92f},
+        { 0.0f,  0.0f, 1.08f},
+        {-1.0f, -1.0f, 1.00f},
+        { 1.0f,  1.0f, 1.00f},
     };
 
-    /* Chunk seguro para 2 GB VRAM da GTX 760: max 512 glifos por launch (~86 MB VRAM) */
     const size_t CHUNK_MAX = 512U;
     float *d_batch = NULL, *d_lb = NULL, *d_ld = NULL;
     OcrWorkspace *d_ws = NULL;
@@ -367,8 +515,8 @@ static int run_batch_raw_mode(const char *in_path, const char *out_path, int tta
     float *h_chunk  = (float *)malloc(CHUNK_MAX * 576U * sizeof(float));
     float *h_lb     = (float *)malloc(CHUNK_MAX * OCR_N_BASE * sizeof(float));
     float *h_ld     = (float *)malloc(CHUNK_MAX * OCR_N_DIAC * sizeof(float));
-    float *acc_lb   = (float *)malloc(CHUNK_MAX * OCR_N_BASE * sizeof(float));
-    float *acc_ld   = (float *)malloc(CHUNK_MAX * OCR_N_DIAC * sizeof(float));
+    float *all_lb   = (float *)calloc(n_total * OCR_N_BASE, sizeof(float));
+    float *all_ld   = (float *)calloc(n_total * OCR_N_DIAC, sizeof(float));
     uint8_t *h_out  = (uint8_t *)malloc(n_total * 2U);
 
     cudaEvent_t ev0, ev1;
@@ -376,44 +524,173 @@ static int run_batch_raw_mode(const char *in_path, const char *out_path, int tta
     CUDA_CHECK(cudaEventCreate(&ev1));
     CUDA_CHECK(cudaEventRecord(ev0));
 
-    for (size_t off = 0; off < n_total; off += CHUNK_MAX) {
-        size_t cur = (n_total - off < CHUNK_MAX) ? (n_total - off) : CHUNK_MAX;
-        memset(acc_lb, 0, cur * OCR_N_BASE * sizeof(float));
-        memset(acc_ld, 0, cur * OCR_N_DIAC * sizeof(float));
+    size_t n_early = 0, n_stressed = 0, n_viterbi_changed = 0;
 
-        for (int t = 0; t < tta_n; ++t) {
-            int dx = shifts_9[t][0], dy = shifts_9[t][1];
-            if (dx == 0 && dy == 0) {
-                memcpy(h_chunk, h_all + off * 576U, cur * 576U * sizeof(float));
-            } else {
+    if (!adaptive_mode) {
+        /* Modo padrão (TTA fixo, 15p) */
+        for (size_t off = 0; off < n_total; off += CHUNK_MAX) {
+            size_t cur = (n_total - off < CHUNK_MAX) ? (n_total - off) : CHUNK_MAX;
+            for (int t = 0; t < tta_n; ++t) {
+                if (t == 0) {
+                    memcpy(h_chunk, h_all + off * 576U, cur * 576U * sizeof(float));
+                } else {
+                    for (size_t g = 0; g < cur; ++g)
+                        transform_glyph_24(h_all + (off + g) * 576U, h_chunk + g * 576U,
+                                           tta_cfg[t][0], tta_cfg[t][1], tta_cfg[t][2]);
+                }
+                CUDA_CHECK(cudaMemcpy(d_batch, h_chunk, cur * 576U * sizeof(float), cudaMemcpyHostToDevice));
+                k_ocr_hybrid_batch_sm30<<<(unsigned int)cur, 256>>>(
+                    d_batch, d_ws, d_base, d_diac, d_lb, d_ld, OCR_DIFF_STEPS
+                );
+                CUDA_CHECK(cudaMemcpy(h_lb, d_lb, cur * OCR_N_BASE * sizeof(float), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_ld, d_ld, cur * OCR_N_DIAC * sizeof(float), cudaMemcpyDeviceToHost));
                 for (size_t g = 0; g < cur; ++g) {
-                    shift_glyph_24(h_all + (off + g) * 576U, h_chunk + g * 576U, dx, dy);
+                    for (uint32_t j = 0; j < OCR_N_BASE; ++j)
+                        all_lb[(off + g) * OCR_N_BASE + j] += h_lb[g * OCR_N_BASE + j] / (float)tta_n;
+                    for (uint32_t j = 0; j < OCR_N_DIAC; ++j)
+                        all_ld[(off + g) * OCR_N_DIAC + j] += h_ld[g * OCR_N_DIAC + j] / (float)tta_n;
                 }
             }
-            CUDA_CHECK(cudaMemcpy(d_batch, h_chunk, cur * 576U * sizeof(float), cudaMemcpyHostToDevice));
+        }
+    } else {
+        /* BLOCO A — Passada 1 rápida (15p x 1x) + Early-Exit por margem + Passada 2 (45p x 9x TTA) nos incertos! */
+        for (size_t off = 0; off < n_total; off += CHUNK_MAX) {
+            size_t cur = (n_total - off < CHUNK_MAX) ? (n_total - off) : CHUNK_MAX;
+            CUDA_CHECK(cudaMemcpy(d_batch, h_all + off * 576U, cur * 576U * sizeof(float), cudaMemcpyHostToDevice));
             k_ocr_hybrid_batch_sm30<<<(unsigned int)cur, 256>>>(
                 d_batch, d_ws, d_base, d_diac, d_lb, d_ld, OCR_DIFF_STEPS
             );
-            CUDA_CHECK(cudaMemcpy(h_lb, d_lb, cur * OCR_N_BASE * sizeof(float), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(h_ld, d_ld, cur * OCR_N_DIAC * sizeof(float), cudaMemcpyDeviceToHost));
-            for (size_t i = 0; i < cur * OCR_N_BASE; ++i) acc_lb[i] += h_lb[i];
-            for (size_t i = 0; i < cur * OCR_N_DIAC; ++i) acc_ld[i] += h_ld[i];
+            CUDA_CHECK(cudaMemcpy(all_lb + off * OCR_N_BASE, d_lb, cur * OCR_N_BASE * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(all_ld + off * OCR_N_DIAC, d_ld, cur * OCR_N_DIAC * sizeof(float), cudaMemcpyDeviceToHost));
         }
 
-        for (size_t g = 0; g < cur; ++g) {
-            uint8_t bb = 0; float mb = -1e30f;
+        /* Seleciona glifos incertos (margin = top1 - top2 < 2.2) */
+        size_t *uncertain = (size_t *)malloc(n_total * sizeof(size_t));
+        for (size_t g = 0; g < n_total; ++g) {
+            float m1 = -1e30f, m2 = -1e30f;
+            const float *lb = all_lb + g * OCR_N_BASE;
             for (uint32_t j = 0; j < OCR_N_BASE; ++j) {
-                float v = acc_lb[g * OCR_N_BASE + j];
-                if (v > mb) { mb = v; bb = (uint8_t)j; }
+                if (lb[j] > m1) { m2 = m1; m1 = lb[j]; }
+                else if (lb[j] > m2) { m2 = lb[j]; }
             }
-            uint8_t bd = 0; float md = -1e30f;
-            for (uint32_t j = 0; j < OCR_N_DIAC; ++j) {
-                float v = acc_ld[g * OCR_N_DIAC + j];
-                if (v > md) { md = v; bd = (uint8_t)j; }
+            if ((m1 - m2) < 2.2f) {
+                uncertain[n_stressed++] = g;
+            } else {
+                n_early++;
             }
-            h_out[(off + g) * 2U]     = bb;
-            h_out[(off + g) * 2U + 1] = bd;
         }
+
+        /* Passada 2: 45 passos de Mini-Diffusion x 9x TTA (shift + escala) nos glifos incertos! */
+        const int STRESS_TTA = 9;
+        const uint32_t STRESS_STEPS = 45U;
+        for (size_t uoff = 0; uoff < n_stressed; uoff += CHUNK_MAX) {
+            size_t cur = (n_stressed - uoff < CHUNK_MAX) ? (n_stressed - uoff) : CHUNK_MAX;
+            for (size_t i = 0; i < cur; ++i) {
+                size_t g = uncertain[uoff + i];
+                for (uint32_t j = 0; j < OCR_N_BASE; ++j) all_lb[g * OCR_N_BASE + j] *= 0.25f;
+                for (uint32_t j = 0; j < OCR_N_DIAC; ++j) all_ld[g * OCR_N_DIAC + j] *= 0.25f;
+            }
+            for (int t = 0; t < STRESS_TTA; ++t) {
+                for (size_t i = 0; i < cur; ++i) {
+                    size_t g = uncertain[uoff + i];
+                    transform_glyph_24(h_all + g * 576U, h_chunk + i * 576U,
+                                       tta_cfg[t][0], tta_cfg[t][1], tta_cfg[t][2]);
+                }
+                CUDA_CHECK(cudaMemcpy(d_batch, h_chunk, cur * 576U * sizeof(float), cudaMemcpyHostToDevice));
+                k_ocr_hybrid_batch_sm30<<<(unsigned int)cur, 256>>>(
+                    d_batch, d_ws, d_base, d_diac, d_lb, d_ld, STRESS_STEPS
+                );
+                CUDA_CHECK(cudaMemcpy(h_lb, d_lb, cur * OCR_N_BASE * sizeof(float), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_ld, d_ld, cur * OCR_N_DIAC * sizeof(float), cudaMemcpyDeviceToHost));
+                float w = 0.75f / (float)STRESS_TTA;
+                for (size_t i = 0; i < cur; ++i) {
+                    size_t g = uncertain[uoff + i];
+                    for (uint32_t j = 0; j < OCR_N_BASE; ++j)
+                        all_lb[g * OCR_N_BASE + j] += w * h_lb[i * OCR_N_BASE + j];
+                    for (uint32_t j = 0; j < OCR_N_DIAC; ++j)
+                        all_ld[g * OCR_N_DIAC + j] += w * h_ld[i * OCR_N_DIAC + j];
+                }
+            }
+        }
+        free(uncertain);
+    }
+
+    /* Extrai Top-4 candidatos base + argmax diacrítico */
+    uint8_t *h_top4_id  = (uint8_t *)malloc(n_total * 4U);
+    float   *h_top4_val = (float *)malloc(n_total * 4U * sizeof(float));
+    uint8_t *h_raw_b    = (uint8_t *)malloc(n_total);
+
+    for (size_t g = 0; g < n_total; ++g) {
+        const float *lb = all_lb + g * OCR_N_BASE;
+        uint8_t tids[4] = {0, 0, 0, 0};
+        float   tvals[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+        for (uint32_t j = 0; j < OCR_N_BASE; ++j) {
+            float v = lb[j];
+            for (int k = 0; k < 4; ++k) {
+                if (v > tvals[k]) {
+                    for (int m = 3; m > k; --m) { tvals[m] = tvals[m - 1]; tids[m] = tids[m - 1]; }
+                    tvals[k] = v; tids[k] = (uint8_t)j;
+                    break;
+                }
+            }
+        }
+        for (int k = 0; k < 4; ++k) {
+            h_top4_id[g * 4U + k]  = tids[k];
+            h_top4_val[g * 4U + k] = tvals[k];
+        }
+        h_raw_b[g] = tids[0];
+
+        uint8_t bd = 0; float md = -1e30f;
+        const float *ld = all_ld + g * OCR_N_DIAC;
+        for (uint32_t j = 0; j < OCR_N_DIAC; ++j) {
+            if (ld[j] > md) { md = ld[j]; bd = (uint8_t)j; }
+        }
+        h_out[g * 2U]     = tids[0];
+        h_out[g * 2U + 1] = bd;
+    }
+
+    /* Estágio 3 na GPU: Viterbi Top-4 por palavra usando c_bigram em __constant__ */
+    if (adaptive_mode && n_total > 0) {
+        uint32_t *w_starts = (uint32_t *)malloc(n_total * sizeof(uint32_t));
+        uint32_t *w_lens   = (uint32_t *)malloc(n_total * sizeof(uint32_t));
+        uint32_t n_words = 0;
+        size_t i = 0;
+        while (i < n_total) {
+            size_t j = i + 1;
+            while (j < n_total && !h_spaces[j] && (j - i) < 64U) j++;
+            w_starts[n_words] = (uint32_t)i;
+            w_lens[n_words]   = (uint32_t)(j - i);
+            n_words++;
+            i = j;
+        }
+
+        uint32_t *d_ws_arr = NULL, *d_wl_arr = NULL;
+        uint8_t  *d_t4id = NULL, *d_vit_out = NULL;
+        float    *d_t4val = NULL;
+        CUDA_CHECK(cudaMalloc(&d_ws_arr,  n_words * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_wl_arr,  n_words * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_t4id,    n_total * 4U));
+        CUDA_CHECK(cudaMalloc(&d_t4val,   n_total * 4U * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_vit_out, n_total));
+
+        CUDA_CHECK(cudaMemcpy(d_ws_arr, w_starts,   n_words * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_wl_arr, w_lens,     n_words * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_t4id,   h_top4_id,  n_total * 4U, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_t4val,  h_top4_val, n_total * 4U * sizeof(float), cudaMemcpyHostToDevice));
+
+        uint32_t threads = 128U;
+        uint32_t blocks  = (n_words + threads - 1U) / threads;
+        k_viterbi_words_sm30<<<blocks, threads>>>(d_ws_arr, d_wl_arr, n_words, d_t4id, d_t4val, d_vit_out, 0.75f);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        uint8_t *h_vit = (uint8_t *)malloc(n_total);
+        CUDA_CHECK(cudaMemcpy(h_vit, d_vit_out, n_total, cudaMemcpyDeviceToHost));
+        for (size_t g = 0; g < n_total; ++g) {
+            if (h_vit[g] != h_raw_b[g]) n_viterbi_changed++;
+            h_out[g * 2U] = h_vit[g];
+        }
+        free(h_vit); free(w_starts); free(w_lens);
+        cudaFree(d_ws_arr); cudaFree(d_wl_arr); cudaFree(d_t4id); cudaFree(d_t4val); cudaFree(d_vit_out);
     }
 
     CUDA_CHECK(cudaEventRecord(ev1));
@@ -423,18 +700,25 @@ static int run_batch_raw_mode(const char *in_path, const char *out_path, int tta
 
     FILE *fo = fopen(out_path, "wb");
     if (!fo || fwrite(h_out, 1, n_total * 2U, fo) != n_total * 2U) {
-        fprintf(stderr, "Erro gravando %s\n", out_path);
         if (fo) fclose(fo);
         return 7;
     }
     fclose(fo);
 
-    printf("BATCH_RAW_CUDA_OK: %zu glifos (TTA=%dx, %zu inferencias) em %.2f ms (%.3f ms/glifo | %.0f glifos/s)\n",
-           n_total, tta_n, n_total * (size_t)tta_n, ms, ms / (float)n_total, (float)n_total / (ms * 1e-3f));
+    if (adaptive_mode) {
+        printf("ADAPTIVE_CUDA_OK: %zu glifos | early_exit=%zu (%.1f%%) | stress_45p_9x=%zu (%.1f%%) | viterbi_fix=%zu | %.2f ms (%.0f glifos/s)\n",
+               n_total, n_early, 100.0 * (double)n_early / (double)n_total,
+               n_stressed, 100.0 * (double)n_stressed / (double)n_total,
+               n_viterbi_changed, ms, (float)n_total / (ms * 1e-3f));
+    } else {
+        printf("BATCH_RAW_CUDA_OK: %zu glifos (TTA=%dx, %zu inferencias) em %.2f ms (%.3f ms/glifo | %.0f glifos/s)\n",
+               n_total, tta_n, n_total * (size_t)tta_n, ms, ms / (float)n_total, (float)n_total / (ms * 1e-3f));
+    }
 
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
     cudaFree(d_batch); cudaFree(d_ws); cudaFree(d_base); cudaFree(d_diac); cudaFree(d_lb); cudaFree(d_ld);
-    free(h_all); free(h_chunk); free(h_lb); free(h_ld); free(acc_lb); free(acc_ld); free(h_out);
+    free(h_all); free(h_spaces); free(h_chunk); free(h_lb); free(h_ld);
+    free(all_lb); free(all_ld); free(h_top4_id); free(h_top4_val); free(h_raw_b); free(h_out);
     return 0;
 }
 
@@ -442,7 +726,8 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         printf("Uso:\n");
         printf("  Benchmark + Paridade: %s <ocr_md_36kb_v3_int8.ocrm> [batch_size=256]\n", argv[0]);
-        printf("  Lote PDF Real:        %s <ocr_md_36kb_v3_int8.ocrm> --batch-raw <in.f32> <out.bin> [tta=1|5|9]\n", argv[0]);
+        printf("  Lote PDF (Fixo):      %s <ocrm> --batch-raw <in.f32> <out.bin> [tta=1|5|9]\n", argv[0]);
+        printf("  Lote PDF (Bloco A):   %s <ocrm> --batch-raw <in.f32> <out.bin> --adaptive [spaces.u8]\n", argv[0]);
         return 1;
     }
     const char *model_path = argv[1];
@@ -456,21 +741,26 @@ int main(int argc, char **argv) {
 
     static OcrModel h_model;
     static OcrWorkspace h_ws;
+    static int8_t h_bigram[BIGRAM_DIM * BIGRAM_DIM];
     int rc = ocr_model_load_file(model_path, &h_model);
     if (rc != 0) {
         fprintf(stderr, "Erro ao carregar %s (rc=%d)\n", model_path, rc);
         return 2;
     }
-    printf("OCRM v3 carregado: %u B pesos (36,66 KB) | sizeof(OcrModel)=%zu B <= 64 KB __constant__ | CRC32 OK!\n",
-           OCR_TOTAL_WEIGHT_BYTES, sizeof(OcrModel));
+    init_bigram_table(h_bigram);
+    printf("OCRM v3 + Bigram carregados: %zu B + %u B = %zu B <= 64 KB __constant__ | CRC32 OK!\n",
+           sizeof(OcrModel), BIGRAM_DIM * BIGRAM_DIM, sizeof(OcrModel) + BIGRAM_DIM * BIGRAM_DIM);
 
-    /* Copia pesos inteiros para __constant__ memory da GPU */
-    CUDA_CHECK(cudaMemcpyToSymbol(c_model, &h_model, sizeof(OcrModel)));
+    CUDA_CHECK(cudaMemcpyToSymbol(c_model,  &h_model, sizeof(OcrModel)));
+    CUDA_CHECK(cudaMemcpyToSymbol(c_bigram, h_bigram, sizeof(h_bigram)));
 
-    /* Modo produção: lote binário vindo de PDF real */
     if (argc >= 5 && strcmp(argv[2], "--batch-raw") == 0) {
+        if (argc >= 6 && strcmp(argv[5], "--adaptive") == 0) {
+            const char *sp = (argc >= 7) ? argv[6] : NULL;
+            return run_batch_raw_mode(argv[3], argv[4], 9, 1, sp);
+        }
         int tta_n = (argc >= 6) ? atoi(argv[5]) : 5;
-        return run_batch_raw_mode(argv[3], argv[4], tta_n);
+        return run_batch_raw_mode(argv[3], argv[4], tta_n, 0, NULL);
     }
 
     int batch_n = (argc >= 3) ? atoi(argv[2]) : 256;
@@ -487,7 +777,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Referência CPU (ocr_engine.c AVX1) no glifo 0 */
     OcrPrediction ref_cpu;
     ocr_infer_glyph(&h_model, &h_ws, h_batch, OCR_DIFF_STEPS, &ref_cpu);
 
@@ -500,7 +789,6 @@ int main(int argc, char **argv) {
     CUDA_CHECK(cudaMalloc(&d_diac,  (size_t)batch_n));
     CUDA_CHECK(cudaMemcpy(d_batch, h_batch, batch_floats * sizeof(float), cudaMemcpyHostToDevice));
 
-    /* Warmup + Benchmark */
     k_ocr_hybrid_batch_sm30<<<batch_n, 256>>>(d_batch, d_ws, d_base, d_diac, NULL, NULL, OCR_DIFF_STEPS);
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -524,10 +812,10 @@ int main(int argc, char **argv) {
     ocr_decode_ptbr(h_base[0], h_diac[0], gpu_utf8);
     int match = (h_base[0] == ref_cpu.base_id && h_diac[0] == ref_cpu.diac_id);
 
-    printf("PARIDADE CPU AVX1 vs GPU (__constant__ + __shared__): CPU='%s' (%u,%u) | GPU='%s' (%u,%u) -> %s\n",
+    printf("PARIDADE CPU AVX1 vs GPU (Bloco A): CPU='%s' (%u,%u) | GPU='%s' (%u,%u) -> %s\n",
            ref_cpu.utf8, ref_cpu.base_id, ref_cpu.diac_id,
            gpu_utf8, h_base[0], h_diac[0], match ? "IDENTICO!" : "DIFERENTE");
-    printf("BENCHMARK CUDA v2: %d glifos (15p + Clifford-OCR) em %.2f ms (%.3f ms/glifo | %.0f glifos/s)\n",
+    printf("BENCHMARK CUDA v3: %d glifos (15p + Clifford-OCR) em %.2f ms (%.3f ms/glifo | %.0f glifos/s)\n",
            batch_n, ms, ms / (float)batch_n, (float)batch_n / (ms * 1e-3f));
 
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);

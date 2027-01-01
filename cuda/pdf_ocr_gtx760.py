@@ -276,7 +276,7 @@ def svc_md_refiner_page(md_ocr_raw, emb_text, sim_threshold=0.34, force_scanned=
     }
 
 
-def process_page_cuda(page_ink, page_idx, stem, ts, out_dir, exe_path, model_path, tta):
+def process_page_cuda(page_ink, page_idx, stem, ts, out_dir, exe_path, model_path, tta, adaptive=False):
     H, W = page_ink.shape
     work_ink = page_ink.copy()
     if W > 1000:
@@ -296,6 +296,7 @@ def process_page_cuda(page_ink, page_idx, stem, ts, out_dir, exe_path, model_pat
         bands.append((max(0, y0 - 4), H))
 
     all_crops = []
+    all_spaces = []
     block_plan = []
     fig_count = 0
 
@@ -331,7 +332,7 @@ def process_page_cuda(page_ink, page_idx, stem, ts, out_dir, exe_path, model_pat
         line_scale = min(11.5 / max(med_h, 1.0), 1.35)
 
         start_idx = len(all_crops)
-        for (gy0, gy1, gx0, gx1, cids) in boxes:
+        for idx_b, (gy0, gy1, gx0, gx1, cids) in enumerate(boxes):
             comp_mask = np.isin(lbl[gy0:gy1, gx0:gx1], cids)
             comp_mask = ndimage.binary_dilation(comp_mask, iterations=1)
             raw_c = line_ink[gy0:gy1, gx0:gx1] * comp_mask.astype(np.float32)
@@ -344,6 +345,8 @@ def process_page_cuda(page_ink, page_idx, stem, ts, out_dir, exe_path, model_pat
             oy, ox = (IMG_SZ - nh) // 2, (IMG_SZ - nw) // 2
             c24[oy:oy+nh, ox:ox+nw] = np.array(pil_c, dtype=np.float32) / 255.0
             all_crops.append(c24)
+            is_word_start = 1 if (idx_b == 0 or (gx0 - boxes[idx_b - 1][3]) >= sp_thr) else 0
+            all_spaces.append(is_word_start)
 
         is_h1 = (len(block_plan) == 0 and bh >= 42)
         block_plan.append(('line', start_idx, boxes, sp_thr, is_h1))
@@ -353,18 +356,22 @@ def process_page_cuda(page_ink, page_idx, stem, ts, out_dir, exe_path, model_pat
         return md_only_figs, 0, fig_count, 0.0
 
     arr = np.ascontiguousarray(np.stack(all_crops, axis=0), dtype=np.float32)
+    sp_arr = np.ascontiguousarray(np.array(all_spaces, dtype=np.uint8))
     with tempfile.TemporaryDirectory() as td:
         in_bin  = os.path.join(td, 'crops.f32')
         out_bin = os.path.join(td, 'preds.bin')
+        sp_bin  = os.path.join(td, 'spaces.u8')
         arr.tofile(in_bin)
+        sp_arr.tofile(sp_bin)
         t_gpu0 = time.time()
-        res = subprocess.run(
-            [exe_path, model_path, '--batch-raw', in_bin, out_bin, str(tta)],
-            capture_output=True, text=True, check=True
-        )
+        if adaptive:
+            cmd = [exe_path, model_path, '--batch-raw', in_bin, out_bin, '--adaptive', sp_bin]
+        else:
+            cmd = [exe_path, model_path, '--batch-raw', in_bin, out_bin, str(tta)]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
         t_gpu = time.time() - t_gpu0
         for ln in res.stdout.splitlines():
-            if 'BATCH_RAW_CUDA_OK' in ln:
+            if 'BATCH_RAW_CUDA_OK' in ln or 'ADAPTIVE_CUDA_OK' in ln:
                 print(f'  [Pág {page_idx:02d} CUDA] {ln}')
         preds = np.fromfile(out_bin, dtype=np.uint8).reshape(-1, 2)
 
@@ -393,6 +400,7 @@ def main():
     ap.add_argument('--out-dir', required=True, help='Diretorio de saida')
     ap.add_argument('--pages', type=int, default=0, help='Numero maximo de paginas (0 = todas)')
     ap.add_argument('--tta', type=int, default=5, choices=[1, 5, 9], help='TTA na GPU (1, 5 ou 9)')
+    ap.add_argument('--adaptive', action='store_true', help='Ativa Bloco A: Adaptive 45p/9x TTA + Viterbi GPU')
     ap.add_argument('--prefix', default='memoria_calculo_09_cuda_pdf', help='Prefixo dos arquivos de saida')
     ap.add_argument('--force-scanned', action='store_true', help='Ignora texto embutido (modo SEM_OCR puro)')
     ap.add_argument('--ref-pdf', default='', help='PDF original opcional usado apenas como gabarito offline de 1-CER')
@@ -408,7 +416,8 @@ def main():
     n_pages = len(pdf_doc) if args.pages <= 0 else min(len(pdf_doc), args.pages)
 
     audit_rows = []
-    mode_lbl = 'SEM_OCR PURO (100% Escaneado)' if args.force_scanned else f'Híbrido Auditado (TTA={args.tta}×)'
+    mode_tag = 'Bloco A (Adaptive 45p/9x + Viterbi GPU)' if args.adaptive else f'TTA={args.tta}×'
+    mode_lbl = f'SEM_OCR PURO — {mode_tag}' if args.force_scanned else f'Híbrido Auditado — {mode_tag}'
     full_md = [f'# Conversão OCR-MD CUDA C Native — {mode_lbl}: {os.path.basename(args.pdf)}\n']
 
     tot_gl, tot_fig, tot_gpu, tot_wall = 0, 0, 0.0, 0.0
@@ -420,7 +429,7 @@ def main():
         bitmap = pdf_doc[p_idx].render(scale=3.0).to_pil().convert('L')
         page_ink = 1.0 - (np.array(bitmap, dtype=np.float32) / 255.0)
         md_ocr, n_gl, n_fig, t_gpu = process_page_cuda(
-            page_ink, p_idx + 1, stem, ts, args.out_dir, args.exe, args.model, args.tta
+            page_ink, p_idx + 1, stem, ts, args.out_dir, args.exe, args.model, args.tta, adaptive=args.adaptive
         )
         md_ref, st = svc_md_refiner_page(
             md_ocr, emb_text, sim_threshold=0.34, force_scanned=args.force_scanned, ref_text_offline=ref_off
