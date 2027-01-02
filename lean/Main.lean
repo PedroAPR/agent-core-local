@@ -5,6 +5,7 @@ import AgentCore.MiniKg
 import AgentCore.DeltaPc
 import AgentCore.SafetyAndCost
 import AgentCore.MiniEtr
+import AgentCore.PtbrLexicon
 
 open AgentCore
 
