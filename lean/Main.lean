@@ -2,6 +2,7 @@ import AgentCore.Core
 import AgentCore.MiniJax
 import AgentCore.OcrPipeline
 import AgentCore.MiniKg
+import AgentCore.DeltaPc
 
 open AgentCore
 
