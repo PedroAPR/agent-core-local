@@ -204,7 +204,7 @@ __device__ void d_clifford_block(
     __syncthreads();
 }
 
-__global__ void k_ocr_hybrid_batch_sm30(
+__global__ void __launch_bounds__(256, 4) k_ocr_hybrid_batch_sm30(
     const float  * __restrict__ batch_raw,
     OcrWorkspace * __restrict__ workspaces,
     uint8_t      * __restrict__ out_base,
@@ -753,6 +753,7 @@ int main(int argc, char **argv) {
 
     CUDA_CHECK(cudaMemcpyToSymbol(c_model,  &h_model, sizeof(OcrModel)));
     CUDA_CHECK(cudaMemcpyToSymbol(c_bigram, h_bigram, sizeof(h_bigram)));
+    CUDA_CHECK(cudaFuncSetCacheConfig(k_ocr_hybrid_batch_sm30, cudaFuncCachePreferShared));
 
     if (argc >= 5 && strcmp(argv[2], "--batch-raw") == 0) {
         if (argc >= 6 && strcmp(argv[5], "--adaptive") == 0) {

@@ -33,15 +33,15 @@ __device__ __forceinline__ float pm_conductance(float grad, float inv_k2) {
     return 1.0f / (1.0f + grad * grad * inv_k2);
 }
 
-/* Kernel 2D 16x16 com halo 18x18 em __shared__ (1.296 B/bloco) */
-__global__ void k_perona_malik_step_sm30(
+/* Kernel 2D 16x16 com halo 18x19 (+1 padding anti-bank-conflict Kepler, 1.368 B/bloco) */
+__global__ void __launch_bounds__(256, 4) k_perona_malik_step_sm30(
     const float * __restrict__ src,
     float       * __restrict__ dst,
     int H, int W,
     float inv_k2,
     float lambda)
 {
-    __shared__ float tile[18][18];
+    __shared__ float tile[18][19];
 
     int tx = threadIdx.x;
     int ty = threadIdx.y;
@@ -122,6 +122,8 @@ int main(int argc, char **argv) {
     dim3 grid((unsigned int)((W + 15) / 16), (unsigned int)((H + 15) / 16));
     float inv_k2 = 1.0f / (kappa * kappa + 1e-8f);
     const float LAMBDA = 0.20f; /* estavel em 2D (<= 0.25) */
+
+    CUDA_CHECK(cudaFuncSetCacheConfig(k_perona_malik_step_sm30, cudaFuncCachePreferShared));
 
     cudaEvent_t ev0, ev1;
     CUDA_CHECK(cudaEventCreate(&ev0));
