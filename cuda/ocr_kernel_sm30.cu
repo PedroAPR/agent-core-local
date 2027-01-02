@@ -204,7 +204,7 @@ __device__ void d_clifford_block(
     __syncthreads();
 }
 
-__global__ void __launch_bounds__(256, 4) k_ocr_hybrid_batch_sm30(
+__global__ void __launch_bounds__(256, 2) k_ocr_hybrid_batch_sm30(
     const float  * __restrict__ batch_raw,
     OcrWorkspace * __restrict__ workspaces,
     uint8_t      * __restrict__ out_base,
