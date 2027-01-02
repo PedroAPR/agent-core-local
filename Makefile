@@ -64,7 +64,7 @@ $(ETR_TEST): mini_etr.c test_mini_etr.c mini_etr.h
 	$(CC) $(CFLAGS_XEON) mini_etr.c test_mini_etr.c -o $(ETR_TEST) $(LDLIBS_MATH)
 
 $(LEX_TEST): ptbr_lexicon.c test_ptbr_lexicon.c ptbr_lexicon.h
-	$(CC) $(CFLAGS_XEON) ptbr_lexicon.c test_ptbr_lexicon.c -o $(LEX_TEST)
+	$(CC) $(CFLAGS_XEON) ptbr_lexicon.c test_ptbr_lexicon.c -o $(LEX_TEST) $(LDLIBS_MATH)
 
 test: $(TARGET)
 	./$(TARGET)

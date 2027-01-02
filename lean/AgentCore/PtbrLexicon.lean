@@ -79,4 +79,32 @@ theorem lex_output_bounded (origLen candLen : Nat)
     (if useCand then candLen else origLen) < LEX_WORD_MAX := by
   cases useCand <;> assumption
 
+def LEX_TOP_K : Nat := 6
+def LEX_TOP6_MIN_MARGIN : Nat := 48
+
+/-- Teorema 6: A estrutura `LexGlyphTop6` (6 uint8 + 2 pad + 6 float32) tem exatamente 32 bytes alinhados. -/
+theorem top6_struct_size_aligned :
+    LEX_TOP_K + 2 + LEX_TOP_K * 4 = 32 := by
+  decide
+
+/-- Decisao formal guiada por logits Top-6 da GPU com guarda de evidencia fisica. -/
+def decideTop6Replacement (isProtected : Bool) (supported minSupport bestCost secondCost maxCost : Nat)
+    (orig cand : String) : String :=
+  if isProtected then orig
+  else if supported < minSupport then orig
+  else if bestCost > maxCost then orig
+  else if secondCost < bestCost + LEX_TOP6_MIN_MARGIN then orig
+  else cand
+
+/-- Teorema 7: A decisao guiada por Top-6 preserva tokens protegidos e rejeita candidatos sem evidencia minima na GPU. -/
+theorem top6_protected_and_evidence_guard
+    (supported minSupport bestCost secondCost maxCost : Nat) (orig cand : String)
+    (hLowEv : supported < minSupport) :
+    decideTop6Replacement true supported minSupport bestCost secondCost maxCost orig cand = orig ∧
+    decideTop6Replacement false supported minSupport bestCost secondCost maxCost orig cand = orig := by
+  constructor
+  · rfl
+  · unfold decideTop6Replacement
+    simp [hLowEv]
+
 end AgentCore.PtbrLexicon

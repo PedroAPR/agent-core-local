@@ -1,6 +1,7 @@
 #include "ptbr_lexicon.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -343,6 +344,146 @@ int ptbr_lex_correct_word(const PtbrLexicon *lex, const char *in_word,
         out_word[0] = (char)toupper((unsigned char)out_word[0]);
     }
     return 1;
+}
+
+/* Mapeamento BASE_CHARS identico a ocr_engine.h (73 simbolos) -> char ASCII minusculo */
+static char ocr_base_id_to_lower(uint8_t id) {
+    static const char BASE_CHARS[74] =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.,;:!?-%()/";
+    if (id >= 73U) return '?';
+    unsigned char c = (unsigned char)BASE_CHARS[id];
+    if (c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
+    return (char)c;
+}
+
+int ptbr_lex_correct_word_top6(const PtbrLexicon *lex, const char *in_word,
+                               const LexGlyphTop6 *glyphs, size_t n_glyphs,
+                               char *out_word, size_t out_cap) {
+    if (lex == NULL || in_word == NULL || out_word == NULL || out_cap == 0U) return 0;
+
+    size_t in_len = strlen(in_word);
+    if (in_len + 1U > out_cap) {
+        memcpy(out_word, in_word, out_cap - 1U);
+        out_word[out_cap - 1U] = '\0';
+        return 0;
+    }
+
+    if (ptbr_lex_is_protected(in_word, in_len)) {
+        memcpy(out_word, in_word, in_len + 1U);
+        return 0;
+    }
+
+    char folded[LEX_WORD_MAX];
+    size_t fl = fold_ptbr_lower(in_word, in_len, folded, sizeof(folded));
+    if (fl < 3U) {
+        memcpy(out_word, in_word, in_len + 1U);
+        return 0;
+    }
+
+    /* Fast-path: se ja esta exato no dicionario, preserva */
+    if (lex->indexed) {
+        for (uint32_t i = lex->len_offset[fl]; i < lex->len_offset[fl + 1U]; i++) {
+            if (strcmp(folded, lex->words[i]) == 0) {
+                memcpy(out_word, in_word, in_len + 1U);
+                return 0;
+            }
+        }
+    }
+
+    /* Se nao ha Top-6 alinhado ao comprimento da palavra, usa fallback visual Q8 */
+    if (glyphs == NULL || n_glyphs != fl || n_glyphs >= LEX_WORD_MAX) {
+        return ptbr_lex_correct_word(lex, in_word, out_word, out_cap);
+    }
+
+    /* Pre-calcula log-probabilidades Top-6 em Q8 na pilha (zero malloc) */
+    char     top_ch[LEX_WORD_MAX][LEX_TOP_K];
+    uint32_t top_cost[LEX_WORD_MAX][LEX_TOP_K];
+    for (size_t t = 0U; t < n_glyphs; t++) {
+        float max_v = glyphs[t].vals[0];
+        for (uint32_t k = 1U; k < LEX_TOP_K; k++) {
+            if (glyphs[t].vals[k] > max_v) max_v = glyphs[t].vals[k];
+        }
+        float sum_e = 0.0f;
+        float exps[LEX_TOP_K];
+        for (uint32_t k = 0U; k < LEX_TOP_K; k++) {
+            float d = glyphs[t].vals[k] - max_v;
+            if (d < -20.0f) d = -20.0f;
+            exps[k] = expf(d);
+            sum_e += exps[k];
+        }
+        float log_z = logf(sum_e > 1e-12f ? sum_e : 1e-12f);
+        for (uint32_t k = 0U; k < LEX_TOP_K; k++) {
+            top_ch[t][k] = ocr_base_id_to_lower(glyphs[t].ids[k]);
+            float d = glyphs[t].vals[k] - max_v;
+            if (d < -20.0f) d = -20.0f;
+            float nll = -(d - log_z); /* >= 0 */
+            float scaled = nll * 128.0f;
+            if (scaled < 0.0f) scaled = 0.0f;
+            if (scaled > 1024.0f) scaled = 1024.0f;
+            top_cost[t][k] = (uint32_t)(scaled + 0.5f);
+        }
+    }
+
+    /* Exige evidencia fisica da GPU em pelo menos ceil(70%) das letras (e >= n_glyphs - 1 para curtas) */
+    size_t min_support = (n_glyphs <= 4U) ? (n_glyphs - 1U) : ((n_glyphs * 7U + 9U) / 10U);
+    uint32_t max_total_cost = (uint32_t)n_glyphs * 260U;
+
+    uint32_t start_i = lex->indexed ? (uint32_t)lex->len_offset[n_glyphs] : 0U;
+    uint32_t end_i   = lex->indexed ? (uint32_t)lex->len_offset[n_glyphs + 1U] : lex->word_count;
+
+    uint32_t best_c = 0xFFFFFFFFU;
+    uint32_t second_c = 0xFFFFFFFFU;
+    uint32_t best_idx = 0U;
+
+    for (uint32_t i = start_i; i < end_i; i++) {
+        if ((size_t)lex->lens[i] != n_glyphs) continue;
+        const char *cand = lex->words[i];
+        uint32_t total_c = 0U;
+        size_t supported = 0U;
+
+        for (size_t t = 0U; t < n_glyphs; t++) {
+            char target = cand[t];
+            uint32_t best_pos_c = 0xFFFFFFFFU;
+            for (uint32_t k = 0U; k < LEX_TOP_K; k++) {
+                if (top_ch[t][k] == target) {
+                    if (top_cost[t][k] < best_pos_c) best_pos_c = top_cost[t][k];
+                }
+            }
+            if (best_pos_c < 0xFFFFFFFFU) {
+                supported++;
+                total_c += best_pos_c;
+            } else {
+                total_c += 420U + ptbr_lex_visual_sub_cost_q8(folded[t], target);
+            }
+            if (total_c > max_total_cost) break;
+        }
+
+        if (supported < min_support || total_c > max_total_cost) continue;
+
+        if (total_c < best_c) {
+            second_c = best_c;
+            best_c = total_c;
+            best_idx = i;
+        } else if (total_c < second_c) {
+            second_c = total_c;
+        }
+    }
+
+    if (best_c <= max_total_cost &&
+        (second_c == 0xFFFFFFFFU || (second_c - best_c) >= LEX_TOP6_MIN_MARGIN)) {
+        const char *rep = lex->words[best_idx];
+        size_t rl = (size_t)lex->lens[best_idx];
+        if (rl + 1U <= out_cap) {
+            memcpy(out_word, rep, rl + 1U);
+            if ((unsigned char)in_word[0] >= 'A' && (unsigned char)in_word[0] <= 'Z') {
+                out_word[0] = (char)toupper((unsigned char)out_word[0]);
+            }
+            return 1;
+        }
+    }
+
+    /* Fallback conservador para distancia visual Q8 (ex: 1 insercao/delecao) */
+    return ptbr_lex_correct_word(lex, in_word, out_word, out_cap);
 }
 
 void ptbr_lex_correct_line(const PtbrLexicon *lex, const char *in_line,

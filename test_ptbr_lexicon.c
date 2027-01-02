@@ -44,6 +44,29 @@ int main(void) {
            st.total_words, st.in_dict_exact, st.protected_kept, st.corrected, st.unchanged_ambig);
     assert(strstr(line_out, "Fica muito mais facil ler como palavras decide CustomerObject IFRS 2027.") != NULL);
 
+    /* 5) Teste Lexicon-Guided Top-6 GPU Scoring (resolve palavra com 2+ erros onde Top-1 falharia) */
+    assert(sizeof(LexGlyphTop6) == 32U);
+    /* Simula "pqlqurqs" onde os caracteres corretos ('p','a','l','a','v','r','a','s') estao no Top-2/Top-3 da GPU! */
+    const char *noisy = "pqlqurqs";
+    const char *truth = "palavras";
+    LexGlyphTop6 g[8];
+    memset(g, 0, sizeof(g));
+    for (size_t i = 0; i < 8; i++) {
+        /* BASE_CHARS: 'a' = 10 .. 'z' = 35 */
+        uint8_t n_id = (uint8_t)(10 + (noisy[i] - 'a'));
+        uint8_t t_id = (uint8_t)(10 + (truth[i] - 'a'));
+        g[i].ids[0] = n_id; g[i].vals[0] = 3.2f;
+        g[i].ids[1] = t_id; g[i].vals[1] = 3.0f; /* quase empatado no Top-2 da GPU */
+        g[i].ids[2] = 14U;  g[i].vals[2] = 0.2f;
+        g[i].ids[3] = 18U;  g[i].vals[3] = -0.5f;
+        g[i].ids[4] = 24U;  g[i].vals[4] = -1.0f;
+        g[i].ids[5] = 29U;  g[i].vals[5] = -1.5f;
+    }
+    /* Sem Top-6 (3 substituicoes + 1 visual), Top-1 manteria inalterado; com Top-6 resolve "palavras"! */
+    assert(ptbr_lex_correct_word(lex, noisy, out, sizeof(out)) == 0);
+    assert(ptbr_lex_correct_word_top6(lex, noisy, g, 8U, out, sizeof(out)) == 1 && strcmp(out, "palavras") == 0);
+    printf("[test_ptbr_lexicon] Top-6 GPU resgatou '%s' -> '%s' (onde Top-1 falharia!)\n", noisy, out);
+
     free(lex);
     printf("PTBR LEXICON C11 AVX1 TEST OK!\n");
     return 0;
