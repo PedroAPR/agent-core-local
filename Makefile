@@ -16,14 +16,15 @@ SPEC_TEST   := test_spectral
 OCR_TEST    := test_ocr_engine
 KG_TEST     := test_mini_kg
 DPC_TEST    := test_deltapc
+ETR_TEST    := test_mini_etr
 SRCS        := step.c checkpoint.c main.c
 HDRS        := contracts.h core_layout.h
 TG_HDRS     := $(HDRS) telegram_adapter.h local_index.h mini_kg.h
 LAKE        := $(HOME)/.elan/bin/lake
 
-.PHONY: all test test-index test-tg test-watcher test-spectral test-ocr test-kg test-deltapc sync-drive lean diff-test bench verify-isa clean
+.PHONY: all test test-index test-tg test-watcher test-spectral test-ocr test-kg test-deltapc test-etr sync-drive lean diff-test bench verify-isa clean
 
-all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) $(WATCHER) $(SPEC_TEST) $(OCR_TEST) $(KG_TEST) $(DPC_TEST)
+all: $(TARGET) $(DIFF_C) $(BENCH_AVX1) $(TG_CLI) $(TG_TEST) $(IDX_TEST) $(WATCHER) $(SPEC_TEST) $(OCR_TEST) $(KG_TEST) $(DPC_TEST) $(ETR_TEST)
 
 $(TARGET): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(SRCS) -o $(TARGET)
@@ -58,6 +59,9 @@ $(KG_TEST): step.c checkpoint.c local_index.c mini_kg.c test_mini_kg.c $(HDRS) l
 $(DPC_TEST): deltapc_engine.c test_deltapc.c deltapc_engine.h
 	$(CC) $(CFLAGS_XEON) deltapc_engine.c test_deltapc.c -o $(DPC_TEST) $(LDLIBS_MATH)
 
+$(ETR_TEST): mini_etr.c test_mini_etr.c mini_etr.h
+	$(CC) $(CFLAGS_XEON) mini_etr.c test_mini_etr.c -o $(ETR_TEST) $(LDLIBS_MATH)
+
 test: $(TARGET)
 	./$(TARGET)
 
@@ -75,6 +79,9 @@ test-kg: $(KG_TEST)
 
 test-deltapc: $(DPC_TEST)
 	./$(DPC_TEST)
+
+test-etr: $(ETR_TEST)
+	./$(ETR_TEST)
 
 test-watcher: $(WATCHER) $(TG_CLI)
 	rm -rf /tmp/watcher_inbox /tmp/watcher.snap /tmp/watcher.snap.idx

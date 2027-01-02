@@ -4,6 +4,7 @@ import AgentCore.OcrPipeline
 import AgentCore.MiniKg
 import AgentCore.DeltaPc
 import AgentCore.SafetyAndCost
+import AgentCore.MiniEtr
 
 open AgentCore
 
