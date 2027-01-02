@@ -72,10 +72,27 @@ int main(int argc, char **argv) {
             fflush(stdout);
             continue;
         }
+        if (strncmp(line, "/ask ", 5U) == 0) {
+            char qbuf[256], doc1[64], doc2[64], bridge[256];
+            snprintf(qbuf, sizeof(qbuf), "%.255s", line + 5);
+            size_t ql = strlen(qbuf);
+            while (ql > 0U && (qbuf[ql - 1U] == '\n' || qbuf[ql - 1U] == '\r')) qbuf[--ql] = '\0';
+            doc1[0] = '\0'; doc2[0] = '\0';
+            int ok = local_index_ask_grounded(index, qbuf, reply, sizeof(reply),
+                                              doc1, sizeof(doc1), doc2, sizeof(doc2));
+            printf("%s\n", reply);
+            if (ok > 0 && doc1[0] != '\0' && doc2[0] != '\0' && kg->header.node_count > 0U) {
+                if (mini_kg_shortest_path(kg, doc1, doc2, bridge, sizeof(bridge)) >= 0) {
+                    printf("  Ponte Mini-KG: %s\n", bridge);
+                }
+            }
+            fflush(stdout);
+            continue;
+        }
         uint64_t ts = now_epoch_ms();
         EventMsg ev;
         if (tg_parse_command(arena, ts, line, &ev) != 0) {
-            printf("Comando desconhecido. Use: /status | /ingest <arquivo> | /search <consulta> | /path <origem> <destino>\n");
+            printf("Comando desconhecido. Use: /status | /ingest <arquivo> | /search <consulta> | /path <A> <B> | /ask <pergunta>\n");
             fflush(stdout);
             continue;
         }

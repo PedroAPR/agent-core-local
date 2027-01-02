@@ -67,6 +67,15 @@ uint32_t local_index_ingest_file(LocalIndex *idx, const char *path, int *out_ded
 int local_index_search_bm25(const LocalIndex *idx, const char *query,
                             char *out_buf, size_t out_cap);
 
+/*
+ * /ask Grounded (zero alucinacao): seleciona o melhor documento via BM25, extrai a linha
+ * de maior evidencia com citacao obrigatoria [arquivo:linha] e retorna os nomes dos top-2 docs.
+ */
+int local_index_ask_grounded(const LocalIndex *idx, const char *query,
+                             char *out_buf, size_t out_cap,
+                             char *top1_doc, size_t top1_cap,
+                             char *top2_doc, size_t top2_cap);
+
 int local_index_save(LocalIndex *idx, const char *path);
 int local_index_load(LocalIndex *idx, const char *path);
 

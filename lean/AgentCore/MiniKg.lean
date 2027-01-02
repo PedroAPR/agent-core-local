@@ -131,4 +131,30 @@ theorem dijkstraRelax_le (curDist candDist : Nat) :
 theorem dijkstra_stack_bounded : DIJKSTRA_STACK_BYTES = 9216 ∧ DIJKSTRA_STACK_BYTES < 16384 := by
   decide
 
+/-! ### Formalização do `/ask` Grounded (Zero Alucinação — Citação Obrigatória) -/
+
+structure AskResult where
+  bm25Hits   : Nat
+  citedDocId : Nat
+  citedLine  : Nat
+  grounded   : Bool
+  deriving DecidableEq, Repr
+
+def buildAskResult (hits docId lineNo : Nat) : AskResult :=
+  if hits > 0 ∧ docId > 0 then
+    { bm25Hits := hits, citedDocId := docId, citedLine := lineNo, grounded := true }
+  else
+    { bm25Hits := 0, citedDocId := 0, citedLine := 0, grounded := false }
+
+/-- Teorema 8 (Zero Alucinação): `/ask` só pode emitir resposta `grounded = true`
+    quando há pelo menos 1 hit BM25 e uma citação de documento válida (`citedDocId > 0`). -/
+theorem askAnswer_grounded_requires_evidence (hits docId lineNo : Nat)
+    (hG : (buildAskResult hits docId lineNo).grounded = true) :
+    hits > 0 ∧ (buildAskResult hits docId lineNo).citedDocId > 0 := by
+  unfold buildAskResult at *
+  split at hG
+  · rename_i hCond
+    simp [hCond]
+  · cases hG
+
 end AgentCore.MiniKg

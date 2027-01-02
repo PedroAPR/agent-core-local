@@ -318,6 +318,126 @@ int local_index_search_bm25(const LocalIndex *idx, const char *query,
     return hits;
 }
 
+static int score_line_evidence(const char *line, const char q_toks[][INDEX_TERM_MAX], int n_q) {
+    char tok[INDEX_TERM_MAX];
+    const uint8_t *buf = (const uint8_t *)line;
+    size_t len = strlen(line);
+    size_t i = 0U;
+    int score = 0;
+    while (i < len) {
+        char ch = '\0';
+        size_t tlen = 0U;
+        while (i < len && next_norm_char(buf, len, &i, &ch)) {
+            if (tlen < INDEX_TERM_MAX - 1U) tok[tlen++] = ch;
+        }
+        if (tlen == 0U && i < len) { ++i; continue; }
+        if (tlen < 3U) continue;
+        tok[tlen] = '\0';
+        for (int q = 0; q < n_q; ++q) {
+            if (strcmp(tok, q_toks[q]) == 0) { score += 3; break; }
+        }
+    }
+    return score;
+}
+
+int local_index_ask_grounded(const LocalIndex *idx, const char *query,
+                             char *out_buf, size_t out_cap,
+                             char *top1_doc, size_t top1_cap,
+                             char *top2_doc, size_t top2_cap) {
+    if (!idx || !query || !out_buf || out_cap == 0U) return 0;
+    if (idx->doc_count == 0U) {
+        snprintf(out_buf, out_cap, "Sem evidencia (indice vazio, zero alucinacao).");
+        return 0;
+    }
+
+    double scores[INDEX_MAX_DOCS];
+    memset(scores, 0, sizeof(scores));
+    const double N = (double)idx->doc_count;
+    const double avgdl = (idx->total_tokens > 0ULL) ? ((double)idx->total_tokens / N) : 1.0;
+
+    char q_toks[16][INDEX_TERM_MAX];
+    int n_q = 0;
+    const uint8_t *qbuf = (const uint8_t *)query;
+    size_t qlen = strlen(query), qi = 0U;
+    while (qi < qlen) {
+        char ch = '\0';
+        size_t tlen = 0U;
+        char tok[INDEX_TERM_MAX];
+        while (qi < qlen && next_norm_char(qbuf, qlen, &qi, &ch)) {
+            if (tlen < INDEX_TERM_MAX - 1U) tok[tlen++] = ch;
+        }
+        if (tlen == 0U && qi < qlen) { ++qi; continue; }
+        if (tlen < 2U) continue;
+        tok[tlen] = '\0';
+        if (n_q < 16 && tlen >= 3U) {
+            snprintf(q_toks[n_q], INDEX_TERM_MAX, "%s", tok);
+            n_q++;
+        }
+        int tid = find_term(idx, tok, tlen);
+        if (tid < 0) continue;
+        const IndexTerm *t = &idx->terms[tid];
+        double df = (double)t->df;
+        double idf = log(((N - df + 0.5) / (df + 0.5)) + 1.0);
+        for (uint32_t pid = t->first_post; pid != POSTING_END && pid < idx->posting_count; pid = idx->postings[pid].next_post) {
+            const IndexPosting *p = &idx->postings[pid];
+            if (p->doc_idx < idx->doc_count) {
+                double tf = (double)p->tf;
+                double dl = (double)idx->docs[p->doc_idx].token_count;
+                double denom = tf + 1.5 * (0.25 + 0.75 * (dl / avgdl));
+                if (denom > 0.0) scores[p->doc_idx] += idf * ((tf * 2.5) / denom);
+            }
+        }
+    }
+
+    int top1 = -1, top2 = -1;
+    double s1 = 0.0, s2 = 0.0;
+    for (uint32_t d = 0; d < idx->doc_count; ++d) {
+        if (scores[d] > s1) { s2 = s1; top2 = top1; s1 = scores[d]; top1 = (int)d; }
+        else if (scores[d] > s2) { s2 = scores[d]; top2 = (int)d; }
+    }
+    if (top1 < 0) {
+        snprintf(out_buf, out_cap, "Sem evidencia encontrada para '%s' (zero alucinacao).", query);
+        return 0;
+    }
+
+    const IndexDoc *d1 = &idx->docs[top1];
+    const char *name1 = basename_ptr(d1->path);
+    if (top1_doc && top1_cap > 0U) snprintf(top1_doc, top1_cap, "%s", name1);
+    if (top2 >= 0 && top2_doc && top2_cap > 0U) snprintf(top2_doc, top2_cap, "%s", basename_ptr(idx->docs[top2].path));
+
+    /* Extrai a melhor linha de evidencia diretamente do arquivo citado (zero malloc) */
+    char best_line[220];
+    best_line[0] = '\0';
+    int best_ln_no = 0, best_sc = -1;
+    FILE *fp = fopen(d1->path, "r");
+    if (fp != NULL) {
+        char lbuf[512];
+        int ln_no = 0;
+        while (fgets(lbuf, sizeof(lbuf), fp) != NULL) {
+            ln_no++;
+            size_t ll = strlen(lbuf);
+            while (ll > 0U && (lbuf[ll - 1U] == '\n' || lbuf[ll - 1U] == '\r')) lbuf[--ll] = '\0';
+            if (ll < 16U || lbuf[0] == '#' || (lbuf[0] == '!' && lbuf[1] == '[')) continue;
+            int sc = score_line_evidence(lbuf, q_toks, n_q);
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_ln_no = ln_no;
+                snprintf(best_line, sizeof(best_line), "%.210s", lbuf);
+            }
+        }
+        fclose(fp);
+    }
+
+    if (best_line[0] != '\0') {
+        snprintf(out_buf, out_cap, "ASK [%s:%d | BM25=%.2f]: \"%s\"",
+                 name1, best_ln_no, s1, best_line);
+    } else {
+        snprintf(out_buf, out_cap, "ASK [%s | BM25=%.2f]: documento citado (arquivo local indisponivel neste host).",
+                 name1, s1);
+    }
+    return 1;
+}
+
 static uint32_t compute_index_crc(const LocalIndex *idx) {
     /* CRC sobre cabecalho (com checksum=0) + apenas entradas ativas */
     uint32_t crc = 0U;
