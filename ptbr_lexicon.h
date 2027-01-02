@@ -55,9 +55,26 @@ uint32_t ptbr_lex_visual_sub_cost_q8(char a, char b);
 /* Distancia de edicao ponderada visual em Q8 entre duas palavras ASCII dobradas */
 uint32_t ptbr_lex_visual_dist_q8(const char *a, size_t la, const char *b, size_t lb);
 
+#define LEX_TOP_K            6U
+#define LEX_TOP6_MIN_MARGIN 48U   /* margem minima Q8 sobre o 2o candidato guiado por Top-6 */
+
+/* 32 bytes exatos por glifo (alinhado em 4 bytes, espelho de cuda/ocr_kernel_sm30.cu) */
+typedef struct {
+    uint8_t ids[LEX_TOP_K];       /* indices em OCR BASE_CHARS (0..72) */
+    uint8_t pad[2];               /* padding explicito -> sizeof == 32 */
+    float   vals[LEX_TOP_K];      /* logits brutos agregados pela GPU (Bloco A) */
+} LexGlyphTop6;
+
 /* Corrige uma palavra (retorna 1 se corrigiu, 0 se manteve original) */
 int ptbr_lex_correct_word(const PtbrLexicon *lex, const char *in_word,
                           char *out_word, size_t out_cap);
+
+/* Corrige uma palavra usando os logits Top-6 reais da GPU (Lexicon-Guided Beam Scorer).
+ * Pontua candidatos do dicionario por -sum log P_GPU(w_t | patch_t) com guarda de evidencia
+ * e fallback automatico para ptbr_lex_correct_word quando houver diferenca de comprimento. */
+int ptbr_lex_correct_word_top6(const PtbrLexicon *lex, const char *in_word,
+                               const LexGlyphTop6 *glyphs, size_t n_glyphs,
+                               char *out_word, size_t out_cap);
 
 /* Corrige uma linha inteira preservando pontuacao, numeros, siglas e camelCase */
 void ptbr_lex_correct_line(const PtbrLexicon *lex, const char *in_line,

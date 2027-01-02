@@ -456,7 +456,8 @@ static void transform_glyph_24(const float *src, float *dst, float dx, float dy,
 }
 
 static int run_batch_raw_mode(const char *in_path, const char *out_path, int tta_n,
-                              int adaptive_mode, const char *spaces_path) {
+                              int adaptive_mode, const char *spaces_path,
+                              const char *top6_path) {
     if (tta_n != 1 && tta_n != 5 && tta_n != 9) tta_n = 5;
     FILE *fi = fopen(in_path, "rb");
     if (!fi) { fprintf(stderr, "Erro ao abrir %s\n", in_path); return 4; }
@@ -705,6 +706,26 @@ static int run_batch_raw_mode(const char *in_path, const char *out_path, int tta
     }
     fclose(fo);
 
+    if (top6_path && top6_path[0]) {
+        typedef struct {
+            uint8_t ids[6];
+            uint8_t pad[2];
+            float   vals[6];
+        } DumpGlyphTop6;
+        FILE *ft = fopen(top6_path, "wb");
+        if (!ft) return 8;
+        for (size_t g = 0; g < n_total; ++g) {
+            DumpGlyphTop6 rec;
+            rec.pad[0] = 0; rec.pad[1] = 0;
+            for (uint32_t k = 0; k < 6U; ++k) {
+                rec.ids[k]  = h_top4_id[g * VIT_BEAM + k];
+                rec.vals[k] = h_top4_val[g * VIT_BEAM + k];
+            }
+            if (fwrite(&rec, sizeof(rec), 1, ft) != 1) { fclose(ft); return 8; }
+        }
+        fclose(ft);
+    }
+
     if (adaptive_mode) {
         printf("ADAPTIVE_CUDA_OK: %zu glifos | early_exit=%zu (%.1f%%) | stress_45p_9x=%zu (%.1f%%) | viterbi_fix=%zu | %.2f ms (%.0f glifos/s)\n",
                n_total, n_early, 100.0 * (double)n_early / (double)n_total,
@@ -727,7 +748,7 @@ int main(int argc, char **argv) {
         printf("Uso:\n");
         printf("  Benchmark + Paridade: %s <ocr_md_36kb_v3_int8.ocrm> [batch_size=256]\n", argv[0]);
         printf("  Lote PDF (Fixo):      %s <ocrm> --batch-raw <in.f32> <out.bin> [tta=1|5|9]\n", argv[0]);
-        printf("  Lote PDF (Bloco A):   %s <ocrm> --batch-raw <in.f32> <out.bin> --adaptive [spaces.u8]\n", argv[0]);
+        printf("  Lote PDF (Bloco A):   %s <ocrm> --batch-raw <in.f32> <out.bin> --adaptive [spaces.u8] [--dump-top6 <top6.bin>]\n", argv[0]);
         return 1;
     }
     const char *model_path = argv[1];
@@ -756,12 +777,18 @@ int main(int argc, char **argv) {
     CUDA_CHECK(cudaFuncSetCacheConfig(k_ocr_hybrid_batch_sm30, cudaFuncCachePreferShared));
 
     if (argc >= 5 && strcmp(argv[2], "--batch-raw") == 0) {
-        if (argc >= 6 && strcmp(argv[5], "--adaptive") == 0) {
-            const char *sp = (argc >= 7) ? argv[6] : NULL;
-            return run_batch_raw_mode(argv[3], argv[4], 9, 1, sp);
+        const char *top6_path = NULL;
+        for (int a = 5; a < argc - 1; ++a) {
+            if (strcmp(argv[a], "--dump-top6") == 0) {
+                top6_path = argv[a + 1];
+            }
         }
-        int tta_n = (argc >= 6) ? atoi(argv[5]) : 5;
-        return run_batch_raw_mode(argv[3], argv[4], tta_n, 0, NULL);
+        if (argc >= 6 && strcmp(argv[5], "--adaptive") == 0) {
+            const char *sp = (argc >= 7 && strcmp(argv[6], "--dump-top6") != 0) ? argv[6] : NULL;
+            return run_batch_raw_mode(argv[3], argv[4], 9, 1, sp, top6_path);
+        }
+        int tta_n = (argc >= 6 && strcmp(argv[5], "--dump-top6") != 0) ? atoi(argv[5]) : 5;
+        return run_batch_raw_mode(argv[3], argv[4], tta_n, 0, NULL, top6_path);
     }
 
     int batch_n = (argc >= 3) ? atoi(argv[2]) : 256;
